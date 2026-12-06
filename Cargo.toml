@@ -9,6 +9,9 @@ repository = "https://github.com/voidrender/deadwax"
 readme = "README.md"
 keywords = ["music", "subsonic", "navidrome", "tui", "mpv"]
 categories = ["command-line-utilities", "multimedia::audio"]
+# The crate needs only the code, the tests and their fixtures. Packaging,
+# release scripts and the macOS notifier live in the repository.
+include = ["/src", "/tests", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [dependencies]
 anyhow = "1.0.104"
