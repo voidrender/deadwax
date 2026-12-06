@@ -17,7 +17,7 @@ The tag starts the release workflow, which:
 1. Stops if the tag doesn't match the version in `Cargo.toml`.
 2. Runs CI on the tagged commit.
 3. Creates the GitHub release with generated notes.
-4. Publishes the crate to crates.io, unless that version is already there.
+4. Publishes the crate to crates.io through trusted publishing, unless that version is already there.
 5. Installs, tests and audits the formula on macOS and Linux from a local tap, then commits it to your tap.
 6. Builds the AUR package in an Arch Linux container, running its tests, attaches the `PKGBUILD` to the release, then pushes `PKGBUILD` and `.SRCINFO` to the AUR.
 
@@ -27,7 +27,7 @@ Rerunning a failed job is safe. An existing release is kept, a version already o
 
 The release dry run (`.github/workflows/release-dry-run.yml`) does what a release does to the crate, the formula and the AUR package, but publishes nothing. It runs `cargo publish --dry-run`, which builds the crate from the packaged files alone. It also builds a tarball of the current commit the way GitHub does, then installs, tests and audits the formula on macOS and Linux and builds the AUR package with its `check()` on Arch Linux. It runs on pull requests that change the packaging, the release scripts, the notifier, or `Cargo.toml`, and you can start it on any branch from the Actions tab.
 
-The dry run never touches crates.io, the tap or the AUR, so it doesn't check the secrets. To check them before tagging:
+The dry run never touches crates.io, the tap or the AUR, so it doesn't check trusted publishing or the secrets. To check them before tagging:
 
 ```sh
 # The tap token: lists the tap's branches, or fails if the token can't read it.
@@ -39,19 +39,25 @@ ssh -i ~/.ssh/aur-deadwax aur@aur.archlinux.org help
 
 ## One-time setup
 
-The workflow needs three secrets in the `deadwax` repository. Without one of them, its job logs a warning and skips publishing.
+Publishing to crates.io uses trusted publishing, and the tap and the AUR each need a secret in the `deadwax` repository. Without its setup, a job logs a warning and skips publishing.
 
 ### crates.io
 
-1. Sign in to [crates.io](https://crates.io) with GitHub.
-2. Under Account Settings → API Tokens, create a token with the `publish-new` and `publish-update` scopes. Limit its crate scope to `deadwax`.
-3. Save it as the `CARGO_REGISTRY_TOKEN` secret:
+crates.io issues the workflow a short-lived token for each release through GitHub's OIDC, so no API token is stored in the repository. Trusted publishing can only be set up for a crate that already exists, so the first version goes up by hand:
+
+1. Sign in to [crates.io](https://crates.io) with GitHub and verify your email address.
+2. Under Account Settings → API Tokens, create a token with the `publish-new` scope.
+3. From a clean checkout of `main`, publish:
 
    ```sh
-   gh secret set CARGO_REGISTRY_TOKEN
+   cargo login
+   cargo publish --locked
    ```
 
-The first release with the token set creates the crate. To publish the current version without tagging a new one, run `cargo login`, then `cargo publish` from a clean checkout.
+4. On the crate's page, open Settings → Trusted Publishing and add a GitHub publisher: owner `voidrender`, repository `deadwax`, workflow `release.yml`, environment `crates-io`.
+5. Revoke the token from step 2.
+
+Until the crate exists, the release job logs a warning and skips crates.io.
 
 ### Homebrew tap
 
