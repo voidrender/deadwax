@@ -27,7 +27,7 @@ Rerunning a failed job is safe. An existing release is kept, a version already o
 
 The release dry run (`.github/workflows/release-dry-run.yml`) does what a release does to the crate, the formula and the AUR package, but publishes nothing. It runs `cargo publish --dry-run`, which builds the crate from the packaged files alone. It also builds a tarball of the current commit the way GitHub does, then installs, tests and audits the formula on macOS and Linux and builds the AUR package with its `check()` on Arch Linux. It runs on pull requests that change the packaging, the release scripts, the notifier, or `Cargo.toml`, and you can start it on any branch from the Actions tab.
 
-The dry run downloads dependencies from crates.io but never publishes to crates.io, the tap or the AUR, so it doesn't check trusted publishing or the secrets. To check them before tagging:
+The dry run downloads dependencies from crates.io but never publishes to crates.io, the tap or the AUR, so it doesn't check trusted publishing or the secrets. The commands below check the tap token and the AUR key before tagging. They don't check trusted publishing. For that, confirm the publisher is listed under Settings → Trusted Publishing on the crate's crates.io page.
 
 ```sh
 # The tap token: lists the tap's branches, or fails if the token can't read it.
