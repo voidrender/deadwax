@@ -1,6 +1,6 @@
 # Packaging
 
-These files are templates for the Homebrew tap and the AUR package. Both build from the source tarball of a tagged GitHub release. The release workflow (`.github/workflows/release.yml`) fills in the version and checksum and publishes both.
+These files are templates for the Homebrew tap and the AUR package. Both build from the source tarball of a tagged GitHub release. The release workflow (`.github/workflows/release.yml`) fills in the version and checksum and publishes both. It also publishes the crate to crates.io.
 
 ## Releasing a version
 
@@ -17,16 +17,17 @@ The tag starts the release workflow, which:
 1. Stops if the tag doesn't match the version in `Cargo.toml`.
 2. Runs CI on the tagged commit.
 3. Creates the GitHub release with generated notes.
-4. Installs, tests and audits the formula on macOS and Linux from a local tap, then commits it to your tap.
-5. Builds the AUR package in an Arch Linux container, running its tests, attaches the `PKGBUILD` to the release, then pushes `PKGBUILD` and `.SRCINFO` to the AUR.
+4. Publishes the crate to crates.io, unless that version is already there.
+5. Installs, tests and audits the formula on macOS and Linux from a local tap, then commits it to your tap.
+6. Builds the AUR package in an Arch Linux container, running its tests, attaches the `PKGBUILD` to the release, then pushes `PKGBUILD` and `.SRCINFO` to the AUR.
 
-Rerunning a failed job is safe. An existing release is kept, and a formula or PKGBUILD that hasn't changed isn't committed again.
+Rerunning a failed job is safe. An existing release is kept, a version already on crates.io is skipped, and a formula or PKGBUILD that hasn't changed isn't committed again.
 
 ## Dry run
 
-The release dry run (`.github/workflows/release-dry-run.yml`) does what a release does to the formula and the AUR package, but publishes nothing. It builds a tarball of the current commit the way GitHub does, then installs, tests and audits the formula on macOS and Linux and builds the AUR package with its `check()` on Arch Linux. It runs on pull requests that change the packaging, the release scripts, the notifier, or `Cargo.toml`, and you can start it on any branch from the Actions tab.
+The release dry run (`.github/workflows/release-dry-run.yml`) does what a release does to the crate, the formula and the AUR package, but publishes nothing. It runs `cargo publish --dry-run`, which builds the crate from the packaged files alone. It also builds a tarball of the current commit the way GitHub does, then installs, tests and audits the formula on macOS and Linux and builds the AUR package with its `check()` on Arch Linux. It runs on pull requests that change the packaging, the release scripts, the notifier, or `Cargo.toml`, and you can start it on any branch from the Actions tab.
 
-The dry run never touches the tap or the AUR, so it doesn't check the two secrets. To check them before tagging:
+The dry run never touches crates.io, the tap or the AUR, so it doesn't check the secrets. To check them before tagging:
 
 ```sh
 # The tap token: lists the tap's branches, or fails if the token can't read it.
@@ -38,7 +39,19 @@ ssh -i ~/.ssh/aur-deadwax aur@aur.archlinux.org help
 
 ## One-time setup
 
-The workflow needs two secrets in the `deadwax` repository. Without one of them, its job logs a warning and skips publishing.
+The workflow needs three secrets in the `deadwax` repository. Without one of them, its job logs a warning and skips publishing.
+
+### crates.io
+
+1. Sign in to [crates.io](https://crates.io) with GitHub.
+2. Under Account Settings → API Tokens, create a token with the `publish-new` and `publish-update` scopes. Limit its crate scope to `deadwax`.
+3. Save it as the `CARGO_REGISTRY_TOKEN` secret:
+
+   ```sh
+   gh secret set CARGO_REGISTRY_TOKEN
+   ```
+
+The first release with the token set creates the crate. To publish the current version without tagging a new one, run `cargo login`, then `cargo publish` from a clean checkout.
 
 ### Homebrew tap
 

@@ -1,8 +1,9 @@
 name: Release dry run
 
-# Builds and tests the Homebrew formula and the AUR package from the current
-# commit, the way a release does, but publishes nothing. It runs on pull
-# requests that touch the packaging, and by hand from the Actions tab.
+# Packages the crate and builds and tests the Homebrew formula and the AUR
+# package from the current commit, the way a release does, but publishes
+# nothing. It runs on pull requests that touch the packaging, and by hand
+# from the Actions tab.
 
 on:
   pull_request:
@@ -31,6 +32,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  crates-io:
+    name: Package the crate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      # Builds the crate from the packaged files alone, so a file missing
+      # from the package fails here rather than at release.
+      - run: cargo publish --dry-run --locked
+
   homebrew:
     name: Test the formula (${{ matrix.os }})
     strategy:
