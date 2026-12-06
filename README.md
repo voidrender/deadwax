@@ -4,6 +4,10 @@
 
 <h1 align="center">Deadwax</h1>
 
+<p align="center">
+  <a href="https://crates.io/crates/deadwax"><img src="https://img.shields.io/crates/v/deadwax" alt="Deadwax on crates.io"></a>
+</p>
+
 Deadwax is a terminal music player for Navidrome and other Subsonic servers. It streams through mpv, shows album art in the terminal, scrobbles to your server, posts track-change notifications, and can publish a "Listening to" status on Discord. It runs on macOS and Linux.
 
 <!-- Screenshot: add assets/screenshot.png and uncomment.
@@ -41,9 +45,15 @@ makepkg -si
 
 Homebrew on Linux works too.
 
-### From source
+### Cargo
 
-You need Rust 1.90 or newer.
+Deadwax is published on [crates.io](https://crates.io/crates/deadwax). You need Rust 1.90 or newer.
+
+```sh
+cargo install deadwax
+```
+
+To build the latest commit on `main` instead of the latest release:
 
 ```sh
 cargo install --git https://github.com/voidrender/deadwax
@@ -228,7 +238,7 @@ Start with `deadwax.log` (see [Files and logs](#files-and-logs)), which records 
 
 Check that Notifications is On in the settings menu (`S`) and that Do Not Disturb or a Focus mode is off. A notification only appears once a track has played for a second.
 
-- macOS: if the status line says macOS isn't allowing them, turn on notifications for Deadwax in System Settings > Notifications. After a source install, make sure the helper is installed (see [From source](#from-source)).
+- macOS: if the status line says macOS isn't allowing them, turn on notifications for Deadwax in System Settings > Notifications. After a Cargo install, make sure the helper is installed (see [Cargo](#cargo)).
 - Linux: run `notify-send test`. If nothing appears, no notification daemon is running. Window managers such as i3 and Hyprland need one, for example dunst or mako.
 
 ### Album art is garbled or missing

@@ -1,9 +1,10 @@
 name: Release
 
 # Pushing a tag such as v0.2.0 runs CI, creates the GitHub release, and
-# publishes the new version to the Homebrew tap and the AUR. The tag must
-# match the version in Cargo.toml. See packaging/README.md for the one-time
-# setup (the tap repository, the AUR key, and the two secrets).
+# publishes the new version to crates.io, the Homebrew tap and the AUR. The
+# tag must match the version in Cargo.toml. See packaging/README.md for the
+# one-time setup (trusted publishing, the tap repository, the AUR key, and
+# the two secrets).
 
 on:
   push:
@@ -72,6 +73,63 @@ jobs:
           sha="$(curl -fsSL --retry 3 "$url" | sha256sum | cut -d' ' -f1)"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
           echo "Source tarball sha256: $sha"
+
+  # Publishes through crates.io trusted publishing, so no API token is stored
+  # in the repository. The crate's first version has to be published by hand
+  # before crates.io accepts trusted publishing for it.
+  crates-io:
+    name: Publish to crates.io
+    needs: [version, ci]
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      # crates.io refuses a version it already has, so a rerun checks first.
+      # curl retries rate limits and server errors. Any status other than
+      # the ones handled here fails the job rather than guessing.
+      - id: check
+        name: Check crates.io
+        run: |
+          api="https://crates.io/api/v1/crates/deadwax"
+          lookup() {
+            curl -sS -o /dev/null -w '%{http_code}' --retry 5 --retry-all-errors \
+              -A "deadwax-release ($GITHUB_REPOSITORY)" "$1" || true
+          }
+          crate="$(lookup "$api")"
+          if [[ "$crate" == 404 ]]; then
+            echo "::warning::deadwax isn't on crates.io yet. Publish the first version by hand, then set up trusted publishing."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [[ "$crate" != 200 ]]; then
+            echo "::error::crates.io answered $crate when looking up the crate."
+            exit 1
+          fi
+          version="$(lookup "$api/$VERSION")"
+          if [[ "$version" == 200 ]]; then
+            echo "deadwax $VERSION is already on crates.io."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$version" == 404 ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::crates.io answered $version when looking up deadwax $VERSION."
+            exit 1
+          fi
+      - if: steps.check.outputs.publish == 'true'
+        uses: actions/checkout@v5
+      - if: steps.check.outputs.publish == 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+      - if: steps.check.outputs.publish == 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - if: steps.check.outputs.publish == 'true'
+        name: Publish
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   # Installs the formula from a local tap first, on macOS and Linux, so a
   # formula that doesn't build never reaches the real tap.

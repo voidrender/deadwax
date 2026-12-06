@@ -1,6 +1,6 @@
 [package]
 name = "deadwax"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.90"
 description = "A terminal music player for Navidrome and other Subsonic servers"
@@ -9,6 +9,9 @@ repository = "https://github.com/voidrender/deadwax"
 readme = "README.md"
 keywords = ["music", "subsonic", "navidrome", "tui", "mpv"]
 categories = ["command-line-utilities", "multimedia::audio"]
+# The crate needs only the code, the tests and their fixtures. Packaging,
+# release scripts and the macOS notifier live in the repository.
+include = ["/src", "/tests", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT"]
 
 [dependencies]
 anyhow = "1.0.104"
