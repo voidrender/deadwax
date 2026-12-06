@@ -39,7 +39,7 @@ ssh -i ~/.ssh/aur-deadwax aur@aur.archlinux.org help
 
 ## One-time setup
 
-Publishing to crates.io uses trusted publishing, and the tap and the AUR each need a secret in the `deadwax` repository. Without its setup, a job logs a warning and skips publishing.
+Publishing to crates.io uses trusted publishing, and the tap and the AUR each need a secret in the `deadwax` repository. Without its secret, the tap or AUR job logs a warning and skips publishing. The crates.io job behaves differently, as described below.
 
 ### crates.io
 
@@ -57,7 +57,7 @@ crates.io issues the workflow a short-lived token for each release through GitHu
 4. On the crate's page, open Settings → Trusted Publishing and add a GitHub publisher: owner `voidrender`, repository `deadwax`, workflow `release.yml`, environment `crates-io`.
 5. Revoke the token from step 2.
 
-Until the crate exists, the release job logs a warning and skips crates.io.
+Until the crate exists, the release job logs a warning and skips crates.io. Once it exists, a missing or wrong trusted publisher makes the crates.io job fail at authentication. The GitHub release, the tap and the AUR don't wait on that job, so they still update and crates.io falls behind. To recover, fix the publisher on crates.io and rerun the failed job. It publishes the tagged version.
 
 ### Homebrew tap
 
