@@ -47,9 +47,10 @@ crates.io issues the workflow a short-lived token for each release through GitHu
 
 1. Sign in to [crates.io](https://crates.io) with GitHub and verify your email address.
 2. Under Account Settings → API Tokens, create a token with the `publish-new` scope.
-3. From a clean checkout of `main`, publish:
+3. Check out the latest release tag, so crates.io gets the same code as that release, and publish. If `main` has changes the tag lacks, cut a new release first and publish from its tag. Publishing `main` under an older version number would put different code on crates.io than the release with that number.
 
    ```sh
+   git checkout vX.Y.Z    # the latest release tag
    cargo login
    cargo publish --locked
    ```
