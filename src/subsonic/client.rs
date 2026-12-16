@@ -117,8 +117,15 @@ impl SubsonicClient {
 
     /// Sends a request built for one base URL, moving to another address
     /// when the server can't be reached. Only connection failures and
-    /// timeouts move it: any response, error statuses included, means the
+    /// timeouts move it. Any response, error statuses included, means the
     /// server answered.
+    ///
+    /// A request that never connected is sent again to the other addresses,
+    /// since the server can't have seen it. One that timed out waiting for a
+    /// response may already have been applied, and sending a playlist edit
+    /// twice would repeat it. So after a timeout only pings go out: the
+    /// client switches if the active address no longer answers, and the
+    /// request still fails.
     async fn send(
         &self,
         build: impl Fn(&str) -> reqwest::RequestBuilder,
@@ -128,31 +135,56 @@ impl SubsonicClient {
             Err(e) if is_unreachable(&e) && self.bases.len() > 1 => e,
             other => return other.map_err(Into::into),
         };
+        let replay = first.is_connect();
         let _probe = self.probe.lock().await;
         let now = self.active.load(Ordering::SeqCst);
-        if now != start {
+        if replay && now != start {
             // Another request already switched while this one waited.
             match build(&self.bases[now]).send().await {
                 Err(e) if is_unreachable(&e) => {}
                 other => return other.map_err(Into::into),
             }
         }
+        if !replay && self.answers(now).await {
+            return Err(first.into());
+        }
         let n = self.bases.len();
         for i in (1..n).map(|k| (now + k) % n) {
+            if !replay {
+                if self.answers(i).await {
+                    self.switch_to(i);
+                    break;
+                }
+                continue;
+            }
             match build(&self.bases[i]).send().await {
                 Err(e) if is_unreachable(&e) => {}
                 other => {
-                    self.active.store(i, Ordering::SeqCst);
-                    let host = Url::parse(&self.bases[i])
-                        .ok()
-                        .and_then(|u| u.host_str().map(str::to_string))
-                        .unwrap_or_default();
-                    tracing::info!(%host, "switched server address");
+                    self.switch_to(i);
                     return other.map_err(Into::into);
                 }
             }
         }
         Err(first.into())
+    }
+
+    /// Whether the address at `index` gives any response to a ping.
+    async fn answers(&self, index: usize) -> bool {
+        self.http
+            .get(format!("{}/rest/ping", self.bases[index]))
+            .query(&self.query(&[]))
+            .send()
+            .await
+            .is_ok()
+    }
+
+    fn switch_to(&self, index: usize) {
+        self.active.store(index, Ordering::SeqCst);
+        let host = Url::parse(&self.bases[index])
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        tracing::info!(%host, "switched server address");
     }
 
     pub fn username(&self) -> &str {
@@ -650,6 +682,62 @@ mod tests {
             ],
         );
         assert_eq!(&*c.bases, ["https://a.example", "https://c.example"]);
+    }
+
+    fn slow_client(primary: &str, alt: &str) -> SubsonicClient {
+        SubsonicClient::with_timeout(
+            primary,
+            "alice",
+            Auth::Password("p".into()),
+            Duration::from_millis(300),
+        )
+        .unwrap()
+        .with_alternates(&[alt.to_string()])
+    }
+
+    #[tokio::test]
+    async fn response_timeout_does_not_replay_request() {
+        let primary = MockServer::start().await;
+        Mock::given(path("/rest/updatePlaylist"))
+            .respond_with(ok().set_delay(Duration::from_secs(2)))
+            .mount(&primary)
+            .await;
+        Mock::given(path("/rest/ping"))
+            .respond_with(ok())
+            .mount(&primary)
+            .await;
+        let alt = MockServer::start().await;
+        Mock::given(path("/rest/updatePlaylist"))
+            .respond_with(ok())
+            .expect(0)
+            .mount(&alt)
+            .await;
+        let c = slow_client(&primary.uri(), &alt.uri());
+        let err = c.call_unit("updatePlaylist", &[]).await.unwrap_err();
+        assert!(matches!(err, SubsonicError::Network(_)), "{err:?}");
+        assert_eq!(c.active_url(), primary.uri());
+    }
+
+    #[tokio::test]
+    async fn response_timeout_switches_when_active_stops_answering() {
+        let primary = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ok().set_delay(Duration::from_secs(2)))
+            .mount(&primary)
+            .await;
+        let alt = MockServer::start().await;
+        Mock::given(path("/rest/ping"))
+            .respond_with(ok())
+            .mount(&alt)
+            .await;
+        Mock::given(path("/rest/updatePlaylist"))
+            .respond_with(ok())
+            .expect(0)
+            .mount(&alt)
+            .await;
+        let c = slow_client(&primary.uri(), &alt.uri());
+        c.call_unit("updatePlaylist", &[]).await.unwrap_err();
+        assert_eq!(c.active_url(), alt.uri());
     }
 
     #[tokio::test]
