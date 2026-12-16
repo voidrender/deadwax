@@ -6,6 +6,7 @@ pub mod queue;
 
 use crate::subsonic::Song;
 use backend::{AudioBackend, BackendEvent};
+use futures::future::BoxFuture;
 use persist::PersistedQueue;
 use queue::{QueueItem, RepeatMode};
 use std::sync::Arc;
@@ -14,6 +15,11 @@ use tokio::sync::{mpsc, watch};
 /// Builds the stream URL for a song. Its output carries auth, so it must
 /// never be logged or shown.
 pub type UrlFor = Arc<dyn Fn(&Song) -> String + Send + Sync>;
+
+/// Called with the URL of a stream that failed. Resolves to `true` when the
+/// server is now reached at another address, so the stream is worth
+/// retrying. The URL carries auth, so it must never be logged or shown.
+pub type Reprobe = Arc<dyn Fn(String) -> BoxFuture<'static, bool> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerCommand {
@@ -116,9 +122,10 @@ pub fn spawn_engine<B: AudioBackend + 'static>(
     backend: B,
     backend_events: mpsc::UnboundedReceiver<BackendEvent>,
     url_for: UrlFor,
+    reprobe: Reprobe,
 ) -> EngineHandle {
     let (commands, command_rx) = mpsc::unbounded_channel();
-    let engine = engine::Engine::new(backend, url_for);
+    let engine = engine::Engine::new(backend, url_for).with_reprobe(reprobe);
     let (snapshot_tx, snapshot) = watch::channel(engine.snapshot());
     let (events_tx, events) = mpsc::unbounded_channel();
     tokio::spawn(engine::run(

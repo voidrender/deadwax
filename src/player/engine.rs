@@ -7,8 +7,9 @@
 
 use crate::player::backend::{AudioBackend, BackendEvent, EndReason, EntryId, LoadMode};
 use crate::player::queue::{Queue, Removed, RepeatMode};
-use crate::player::{EngineEvent, PlayerCommand, PlayerSnapshot, Status, UrlFor};
+use crate::player::{EngineEvent, PlayerCommand, PlayerSnapshot, Reprobe, Status, UrlFor};
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -23,10 +24,18 @@ pub struct Engine<B> {
     backend: B,
     queue: Queue,
     url_for: UrlFor,
+    reprobe: Reprobe,
     /// Backend entry id and queue uid of the playing entry.
     loaded_current: Option<(EntryId, u64)>,
     /// Backend entry id and queue uid of the gapless preload.
     loaded_next: Option<(EntryId, u64)>,
+    /// Stream URL of `loaded_current`. It carries auth, so never log it.
+    current_url: Option<String>,
+    /// Stream URL of `loaded_next`. It carries auth, so never log it.
+    next_url: Option<String>,
+    /// Queue uid of the track last reloaded after an address switch, so a
+    /// track is retried at most once.
+    retried_uid: Option<u64>,
     status: Status,
     position: f64,
     duration: f64,
@@ -64,8 +73,12 @@ impl<B: AudioBackend> Engine<B> {
             backend,
             queue: Queue::new(),
             url_for,
+            reprobe: Arc::new(|_| Box::pin(async { false })),
             loaded_current: None,
             loaded_next: None,
+            current_url: None,
+            next_url: None,
+            retried_uid: None,
             status: Status::Stopped,
             position: 0.0,
             duration: 0.0,
@@ -374,6 +387,7 @@ impl<B: AudioBackend> Engine<B> {
                 return;
             }
             self.loaded_current = self.loaded_next.take();
+            self.current_url = self.next_url.take();
             self.begin_track(None, true);
             self.mark_started(ev);
             self.sync_next().await;
@@ -412,6 +426,9 @@ impl<B: AudioBackend> Engine<B> {
                 }
             }
             EndReason::Error(msg) => {
+                if self.retry_after_switch(ev).await {
+                    return;
+                }
                 let title = self
                     .queue
                     .current()
@@ -611,6 +628,7 @@ impl<B: AudioBackend> Engine<B> {
             Ok(id) => {
                 tracing::info!(song_id = %song.id, title = %song.title, "loading track");
                 self.loaded_current = Some((id, uid));
+                self.current_url = Some(url);
                 self.pause_set(paused);
                 self.begin_track(start, announce);
                 self.status = if paused {
@@ -635,6 +653,34 @@ impl<B: AudioBackend> Engine<B> {
                 self.stop(false, ev).await;
             }
         }
+    }
+
+    /// After a stream error, asks whether the server moved to another
+    /// address and, if it did, reloads the current track there at the same
+    /// position. Each track gets one retry. Returns whether it reloaded.
+    async fn retry_after_switch(&mut self, ev: &mut Vec<EngineEvent>) -> bool {
+        let Some(uid) = self.loaded_current.map(|(_, uid)| uid) else {
+            return false;
+        };
+        let Some(url) = self.current_url.clone() else {
+            return false;
+        };
+        if self.retried_uid == Some(uid) || !(self.reprobe)(url).await {
+            return false;
+        }
+        self.retried_uid = Some(uid);
+        tracing::info!("retrying the current track on the new server address");
+        let start = Some(self.position).filter(|p| *p > 0.0);
+        let paused = self.status == Status::Paused;
+        self.play_current_from(start, paused, false, ev).await;
+        true
+    }
+
+    /// Replaces the reprobe hook. The default one never retries.
+    #[must_use]
+    pub fn with_reprobe(mut self, reprobe: Reprobe) -> Self {
+        self.reprobe = reprobe;
+        self
     }
 
     /// Resets per-track state when `loaded_current` changes.
@@ -672,7 +718,10 @@ impl<B: AudioBackend> Engine<B> {
             let url = (self.url_for)(&song);
             let title = media_title(&song);
             match self.backend.load(&url, &title, LoadMode::Append).await {
-                Ok(id) => self.loaded_next = Some((id, uid)),
+                Ok(id) => {
+                    self.loaded_next = Some((id, uid));
+                    self.next_url = Some(url);
+                }
                 Err(e) => tracing::warn!(song_id = %song.id, "preload failed: {e:#}"),
             }
         }
@@ -953,6 +1002,76 @@ mod tests {
         let ev = e.handle_backend(BackendEvent::FileStarted(2)).await;
         assert_eq!(ev, [EngineEvent::TrackStarted(Box::new(song("1")))]);
         assert_eq!(e.backend.calls, [append("u:2")]);
+    }
+
+    /// Installs a reprobe hook that records the URL it is asked about and
+    /// reports that the server address changed.
+    fn switching(
+        e: Engine<FakeBackend>,
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Engine<FakeBackend> {
+        e.with_reprobe(Arc::new(move |url: String| {
+            seen.lock().unwrap().push(url);
+            Box::pin(async { true })
+        }))
+    }
+
+    #[tokio::test]
+    async fn stream_error_after_switch_reloads_same_track() {
+        let seen = Arc::default();
+        let mut e = switching(playing(3).await, Arc::clone(&seen));
+        let ev = e
+            .handle_backend(ended(1, EndReason::Error("refused".into())))
+            .await;
+        assert_eq!(ev, []);
+        assert_eq!(*seen.lock().unwrap(), ["u:0"]);
+        assert_eq!(e.backend.calls, [load("u:0", PLAY), append("u:1")]);
+    }
+
+    #[tokio::test]
+    async fn second_stream_error_on_same_track_moves_on() {
+        let seen = Arc::default();
+        let mut e = switching(playing(3).await, Arc::clone(&seen));
+        e.handle_backend(ended(1, EndReason::Error("refused".into())))
+            .await;
+        let ev = e
+            .handle_backend(ended(3, EndReason::Error("refused".into())))
+            .await;
+        assert_eq!(ev, [EngineEvent::Error("Couldn't play t0: refused".into())]);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let ev = e.handle_backend(BackendEvent::FileStarted(4)).await;
+        assert_eq!(ev, [EngineEvent::TrackStarted(Box::new(song("1")))]);
+    }
+
+    #[tokio::test]
+    async fn preload_error_after_switch_retries_with_preload_url() {
+        let seen = Arc::default();
+        let mut e = switching(playing(3).await, Arc::clone(&seen));
+        e.handle_backend(BackendEvent::FileStarted(2)).await;
+        e.backend.calls.clear();
+        let ev = e
+            .handle_backend(ended(2, EndReason::Error("refused".into())))
+            .await;
+        assert_eq!(ev, []);
+        assert_eq!(*seen.lock().unwrap(), ["u:1"]);
+        assert_eq!(e.backend.calls, [load("u:1", PLAY), append("u:2")]);
+    }
+
+    #[tokio::test]
+    async fn stream_error_without_switch_keeps_old_behavior() {
+        let mut e = playing(3)
+            .await
+            .with_reprobe(Arc::new(|_| Box::pin(async { false })));
+        let ev = e
+            .handle_backend(ended(1, EndReason::Error("loading failed".into())))
+            .await;
+        assert_eq!(
+            ev,
+            [EngineEvent::Error(
+                "Couldn't play t0: loading failed".into()
+            )]
+        );
+        assert_eq!(e.backend.calls, []);
     }
 
     #[tokio::test]
@@ -1551,7 +1670,12 @@ mod tests {
     async fn spawned_engine_publishes_snapshots() {
         let (tx, rx) = mpsc::unbounded_channel();
         let url_for: UrlFor = Arc::new(|s: &Song| format!("u:{}", s.id));
-        let mut h = crate::player::spawn_engine(FakeBackend::default(), rx, url_for);
+        let mut h = crate::player::spawn_engine(
+            FakeBackend::default(),
+            rx,
+            url_for,
+            Arc::new(|_| Box::pin(async { false })),
+        );
         h.commands
             .send(PlayerCommand::PlayQueue {
                 songs: songs(2),
