@@ -142,8 +142,13 @@ impl SubsonicClient {
     /// address. Pings the server, which switches addresses if the active one
     /// can't be reached, and returns `true` when the active address is no
     /// longer the one `failed_url` was built from.
+    ///
+    /// With a single address, a stream built from that address has nowhere
+    /// else to go, so no ping is sent. One built from an address that was
+    /// since removed from the list can still retry here.
     pub async fn recover_stream(&self, failed_url: &str) -> bool {
-        if self.bases.len() == 1 || self.ping().await.is_err() {
+        let stuck = self.bases.len() == 1 && built_from(failed_url, &self.bases[0]);
+        if stuck || self.ping().await.is_err() {
             return false;
         }
         !built_from(failed_url, &self.active_url())
@@ -822,6 +827,17 @@ mod tests {
         let server = ping_server(0).await;
         let c = client_for(&server);
         assert!(!c.recover_stream(&c.stream_url("s")).await);
+    }
+
+    #[tokio::test]
+    async fn recover_stream_after_removing_the_alternate_retries_on_primary() {
+        let primary = ping_server(1).await;
+        let alt = MockServer::start().await;
+        let on_alt = with_alts(&primary.uri(), &[alt.uri()]);
+        on_alt.switch_to(1);
+        let failed = on_alt.stream_url("s");
+        let c = client_for(&primary);
+        assert!(c.recover_stream(&failed).await);
     }
 
     #[test]
