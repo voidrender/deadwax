@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -14,11 +16,23 @@ const CLIENT_NAME: &str = "deadwax";
 /// Albums requested per `getAlbumList2` page. The API allows at most 500.
 pub const ALBUM_PAGE: u32 = 500;
 
-/// Async Subsonic API client. Cheap to clone.
+/// Longest wait for a connection to one address, so trying every address
+/// after a failure stays quick.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Async Subsonic API client. Cheap to clone. Clones share which address is
+/// in use, so a switch made by one request applies to all of them.
 #[derive(Clone)]
 pub struct SubsonicClient {
     http: reqwest::Client,
-    base: String,
+    /// Base URLs of the server. The first is the primary, which names the
+    /// login, and the rest are alternates tried when it can't be reached.
+    bases: Arc<[String]>,
+    /// Index into `bases` of the address requests go to.
+    active: Arc<AtomicUsize>,
+    /// Held while one request tries the other addresses, so failures that
+    /// happen together don't each walk the list.
+    probe: Arc<tokio::sync::Mutex<()>>,
     username: String,
     auth: Auth,
 }
@@ -34,22 +48,106 @@ impl SubsonicClient {
         auth: Auth,
         timeout: Duration,
     ) -> Result<Self, SubsonicError> {
-        let parsed = Url::parse(server_url)
-            .map_err(|_| SubsonicError::Parse("invalid server URL".into()))?;
-        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        if !is_http_url(server_url) {
             return Err(SubsonicError::Parse("invalid server URL".into()));
         }
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .connect_timeout(timeout.min(CONNECT_TIMEOUT))
+            .build()?;
         Ok(Self {
             http,
-            base: server_url.trim_end_matches('/').to_string(),
+            bases: Arc::from([server_url.trim_end_matches('/').to_string()]),
+            active: Arc::new(AtomicUsize::new(0)),
+            probe: Arc::new(tokio::sync::Mutex::new(())),
             username: username.to_string(),
             auth,
         })
     }
 
+    /// Adds other addresses for the same server, tried in order when the
+    /// one in use can't be reached. An address that isn't an http(s) URL is
+    /// dropped with a warning, and so is one already in the list.
+    #[must_use]
+    pub fn with_alternates(self, urls: &[String]) -> Self {
+        let mut bases = self.bases.to_vec();
+        for (i, url) in urls.iter().enumerate() {
+            if !is_http_url(url) {
+                tracing::warn!(index = i, "ignoring alternate server URL that isn't valid");
+                continue;
+            }
+            let url = url.trim_end_matches('/').to_string();
+            if !bases.contains(&url) {
+                bases.push(url);
+            }
+        }
+        Self {
+            bases: bases.into(),
+            active: Arc::new(AtomicUsize::new(0)),
+            ..self
+        }
+    }
+
+    /// The primary address. It names the login, so it stays the same when
+    /// requests move to an alternate.
     pub fn server_url(&self) -> &str {
-        &self.base
+        &self.bases[0]
+    }
+
+    /// The address requests currently go to.
+    pub fn active_url(&self) -> String {
+        self.bases[self.active.load(Ordering::SeqCst)].clone()
+    }
+
+    /// Checks whether a stream that failed can be retried on another
+    /// address. Pings the server, which switches addresses if the active one
+    /// can't be reached, and returns `true` when the active address is no
+    /// longer the one `failed_url` was built from.
+    pub async fn recover_stream(&self, failed_url: &str) -> bool {
+        if self.ping().await.is_err() {
+            return false;
+        }
+        !failed_url.starts_with(&format!("{}/rest/", self.active_url()))
+    }
+
+    /// Sends a request built for one base URL, moving to another address
+    /// when the server can't be reached. Only connection failures and
+    /// timeouts move it: any response, error statuses included, means the
+    /// server answered.
+    async fn send(
+        &self,
+        build: impl Fn(&str) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, SubsonicError> {
+        let start = self.active.load(Ordering::SeqCst);
+        let first = match build(&self.bases[start]).send().await {
+            Err(e) if is_unreachable(&e) && self.bases.len() > 1 => e,
+            other => return other.map_err(Into::into),
+        };
+        let _probe = self.probe.lock().await;
+        let now = self.active.load(Ordering::SeqCst);
+        if now != start {
+            // Another request already switched while this one waited.
+            match build(&self.bases[now]).send().await {
+                Err(e) if is_unreachable(&e) => {}
+                other => return other.map_err(Into::into),
+            }
+        }
+        let n = self.bases.len();
+        for i in (1..n).map(|k| (now + k) % n) {
+            match build(&self.bases[i]).send().await {
+                Err(e) if is_unreachable(&e) => {}
+                other => {
+                    self.active.store(i, Ordering::SeqCst);
+                    let host = Url::parse(&self.bases[i])
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_string))
+                        .unwrap_or_default();
+                    tracing::info!(%host, "switched server address");
+                    return other.map_err(Into::into);
+                }
+            }
+        }
+        Err(first.into())
     }
 
     pub fn username(&self) -> &str {
@@ -76,7 +174,7 @@ impl SubsonicClient {
             ("id", song_id.to_string()),
             ("estimateContentLength", "true".to_string()),
         ]);
-        let mut url = Url::parse(&format!("{}/rest/stream", self.base))
+        let mut url = Url::parse(&format!("{}/rest/stream", self.active_url()))
             .expect("base URL validated in constructor");
         url.query_pairs_mut().extend_pairs(q);
         url.into()
@@ -91,11 +189,13 @@ impl SubsonicClient {
         endpoint: &str,
         params: &[(&str, String)],
     ) -> Result<Value, SubsonicError> {
+        let query = self.query(params);
         let resp = self
-            .http
-            .get(format!("{}/rest/{endpoint}", self.base))
-            .query(&self.query(params))
-            .send()
+            .send(|base| {
+                self.http
+                    .get(format!("{base}/rest/{endpoint}"))
+                    .query(&query)
+            })
             .await?
             .error_for_status()?;
         let body: Value = resp.json().await?;
@@ -256,11 +356,13 @@ impl SubsonicClient {
 
     /// Fetches raw image bytes. A JSON body means the server returned an error envelope.
     pub async fn cover_art(&self, cover_id: &str, size: u32) -> Result<Vec<u8>, SubsonicError> {
+        let query = self.query(&[("id", cover_id.to_string()), ("size", size.to_string())]);
         let resp = self
-            .http
-            .get(format!("{}/rest/getCoverArt", self.base))
-            .query(&self.query(&[("id", cover_id.to_string()), ("size", size.to_string())]))
-            .send()
+            .send(|base| {
+                self.http
+                    .get(format!("{base}/rest/getCoverArt"))
+                    .query(&query)
+            })
             .await?
             .error_for_status()?;
         let is_json = resp
@@ -275,6 +377,16 @@ impl SubsonicClient {
         }
         Ok(resp.bytes().await?.to_vec())
     }
+}
+
+/// Whether `url` parses as an http(s) URL with a host.
+fn is_http_url(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+
+/// Whether a request failed without reaching the server.
+fn is_unreachable(e: &reqwest::Error) -> bool {
+    e.is_connect() || e.is_timeout()
 }
 
 #[cfg(test)]
@@ -406,6 +518,143 @@ mod tests {
         ] {
             assert!(u.contains(needle), "{u} missing {needle}");
         }
+    }
+
+    const DEAD: &str = "http://127.0.0.1:1";
+    const DEAD2: &str = "http://127.0.0.1:2";
+
+    fn with_alts(primary: &str, alts: &[String]) -> SubsonicClient {
+        SubsonicClient::new(primary, "alice", Auth::Password("p".into()))
+            .unwrap()
+            .with_alternates(alts)
+    }
+
+    async fn ping_server(times: u64) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(path("/rest/ping"))
+            .respond_with(ok())
+            .expect(times)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn fails_over_to_reachable_alternate() {
+        let alt = ping_server(2).await;
+        let c = with_alts(DEAD, &[alt.uri()]);
+        c.ping().await.unwrap();
+        assert_eq!(c.active_url(), alt.uri());
+        assert_eq!(c.server_url(), DEAD);
+        let u = c.clone().stream_url("s");
+        assert!(u.starts_with(&format!("{}/rest/stream", alt.uri())));
+        c.ping().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_error_does_not_fail_over() {
+        let primary = MockServer::start().await;
+        Mock::given(path("/rest/ping"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"subsonic-response":{
+                "status":"failed","error":{"code":40,"message":"Wrong username or password"}}})),
+            )
+            .mount(&primary)
+            .await;
+        let alt = ping_server(0).await;
+        let c = with_alts(&primary.uri(), &[alt.uri()]);
+        let err = c.ping().await.unwrap_err();
+        assert!(
+            matches!(err, SubsonicError::Api { code: 40, .. }),
+            "{err:?}"
+        );
+        assert_eq!(c.active_url(), primary.uri());
+    }
+
+    #[tokio::test]
+    async fn http_error_does_not_fail_over() {
+        let primary = MockServer::start().await;
+        Mock::given(path("/rest/ping"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&primary)
+            .await;
+        let alt = ping_server(0).await;
+        let c = with_alts(&primary.uri(), &[alt.uri()]);
+        let err = c.ping().await.unwrap_err();
+        assert!(matches!(err, SubsonicError::Network(_)), "{err:?}");
+        assert_eq!(c.active_url(), primary.uri());
+    }
+
+    #[tokio::test]
+    async fn all_unreachable_returns_error_and_keeps_active() {
+        let c = with_alts(DEAD, &[DEAD2.to_string()]);
+        let err = c.ping().await.unwrap_err();
+        assert!(matches!(err, SubsonicError::Network(_)), "{err:?}");
+        assert_eq!(c.active_url(), DEAD);
+    }
+
+    #[tokio::test]
+    async fn failover_wraps_to_primary() {
+        let primary = ping_server(1).await;
+        let c = with_alts(&primary.uri(), &[DEAD.to_string()]);
+        c.active.store(1, Ordering::SeqCst);
+        c.ping().await.unwrap();
+        assert_eq!(c.active_url(), primary.uri());
+    }
+
+    #[tokio::test]
+    async fn concurrent_failure_uses_address_another_task_found() {
+        let a = ping_server(0).await;
+        let b = ping_server(1).await;
+        let c = with_alts(DEAD, &[a.uri(), b.uri()]);
+        let guard = c.probe.lock().await;
+        let task = tokio::spawn({
+            let c = c.clone();
+            async move { c.ping().await }
+        });
+        // Let the request fail on the primary and wait for the probe lock.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.active.store(2, Ordering::SeqCst);
+        drop(guard);
+        task.await.unwrap().unwrap();
+        assert_eq!(c.active_url(), b.uri());
+    }
+
+    #[tokio::test]
+    async fn cover_art_fails_over() {
+        let alt = MockServer::start().await;
+        Mock::given(path("/rest/getCoverArt"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(vec![1u8, 2, 3], "image/png"))
+            .mount(&alt)
+            .await;
+        let c = with_alts(DEAD, &[alt.uri()]);
+        assert_eq!(c.cover_art("al-1", 300).await.unwrap(), [1, 2, 3]);
+        assert_eq!(c.active_url(), alt.uri());
+    }
+
+    #[test]
+    fn invalid_alternates_are_dropped() {
+        let c = with_alts(
+            "https://a.example",
+            &[
+                "ftp://b".into(),
+                "not a url".into(),
+                "https://a.example/".into(),
+                "https://c.example".into(),
+                "https://c.example/".into(),
+            ],
+        );
+        assert_eq!(&*c.bases, ["https://a.example", "https://c.example"]);
+    }
+
+    #[tokio::test]
+    async fn recover_stream_reports_switch_once() {
+        let alt = ping_server(2).await;
+        let c = with_alts(DEAD, &[alt.uri()]);
+        let old = c.stream_url("s");
+        assert!(c.recover_stream(&old).await);
+        let new = c.stream_url("s");
+        assert!(!c.recover_stream(&new).await);
     }
 
     fn fixture(body: &str) -> ResponseTemplate {
