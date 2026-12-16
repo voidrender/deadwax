@@ -89,7 +89,7 @@ Requests use Subsonic token auth only. Stream URLs carry credentials, so they ar
 
 ## Configuration
 
-The config file is `$XDG_CONFIG_HOME/deadwax/config.toml`, or `~/.config/deadwax/config.toml` when `XDG_CONFIG_HOME` is not set. This applies on macOS too. The login screen creates it. The settings menu (`S`) changes Discord presence, the Discord status, notifications, and the album art protocol, and you can edit the file by hand for the rest.
+The config file is `$XDG_CONFIG_HOME/deadwax/config.toml`, or `~/.config/deadwax/config.toml` when `XDG_CONFIG_HOME` is not set. This applies on macOS too. The login screen creates it. The settings menu (`S`) changes Discord presence, the Discord status, notifications, the album art protocol, and the server's alternate addresses. You can edit the file by hand for the rest.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -113,7 +113,7 @@ image_protocol = "kitty"
 
 ### Alternate addresses
 
-If your server has more than one address, such as `music.lan` at home and a Tailscale name for when you're away, list the others in `alternate_urls`:
+If your server has more than one address, such as `music.lan` at home and a Tailscale name for when you're away, add the others under Server addresses in the settings menu (`S`), or list them in `alternate_urls`:
 
 ```toml
 server_url = "http://music.lan:4533"
@@ -121,6 +121,8 @@ alternate_urls = ["https://music.tailnet-name.ts.net"]
 ```
 
 Deadwax starts with `server_url`. When a request or a stream can't reach the address in use, it tries the others in order and stays on the first one that answers. A track that failed because of the switch starts again on the new address. The saved login stays tied to `server_url`, so switching addresses doesn't log you out. Logging in to a different server clears the list.
+
+In the Server addresses list, `a` adds an address and `d` removes the selected one. Changes save and apply right away. A dot marks the address in use, and a new address gets a quick check that says whether the server answered there. Deadwax keeps an address it couldn't reach, since it may only work from another network.
 
 ## Discord presence
 
@@ -176,7 +178,7 @@ Press `?` in the app for the same list. When a text input has focus (search, log
 | `q` or `Ctrl+C` | Quit |
 | `Esc` | Close a popup or leave a text input |
 
-The info popup (`i`) works on songs, albums, artists, and playlists. `i`, `Esc`, or `Enter` closes it. In the settings popup, `j` and `k` move, `Enter` or `space` changes the selected setting, and `S` or `Esc` closes it.
+The info popup (`i`) works on songs, albums, artists, and playlists. `i`, `Esc`, or `Enter` closes it. In the settings popup, `j` and `k` move, `Enter` or `space` changes the selected setting, and `S` or `Esc` closes it. `Esc` in the Server addresses list goes back to the settings.
 
 ### Sorting
 

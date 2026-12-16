@@ -1,3 +1,4 @@
+pub mod addresses;
 pub mod art;
 pub mod help;
 pub mod info;
@@ -39,6 +40,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             info::draw(frame, area, &info, &mut app.art);
         }
         Some(Popup::Settings { sel }) => settings::draw(frame, area, app, *sel, &mut hits),
+        Some(Popup::Addresses { sel }) => addresses::draw(frame, area, app, *sel, &mut hits),
         Some(popup) => draw_popup(frame, area, popup, &mut hits),
         None => {}
     }
@@ -148,7 +150,7 @@ fn draw_popup(frame: &mut Frame, area: Rect, popup: &Popup, hits: &mut HitMap) {
         Popup::PlaylistPicker(picker) => playlists::draw_picker(frame, area, picker, hits),
         // Drawn by `info::draw` and `settings::draw`, which need more than
         // the popup.
-        Popup::Info(_) | Popup::Settings { .. } => {}
+        Popup::Info(_) | Popup::Settings { .. } | Popup::Addresses { .. } => {}
     }
 }
 

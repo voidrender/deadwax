@@ -81,6 +81,10 @@ pub enum Popup {
     Settings {
         sel: usize,
     },
+    /// The server's addresses, opened from settings, with the selected row.
+    Addresses {
+        sel: usize,
+    },
 }
 
 /// Results of async work spawned by the runtime. The task that issues a
@@ -244,6 +248,11 @@ pub enum AppEvent {
     ArtResized(ResizeDone),
     /// A message from a background service, shown for a while.
     Status(String),
+    /// Whether the server answered at an address added in settings.
+    AddressChecked {
+        id: u64,
+        reachable: bool,
+    },
 }
 
 /// Side effects the runtime carries out for the app. Player commands go
@@ -311,6 +320,14 @@ pub enum Effect {
     SaveSorts(Sorts),
     /// Write the settings to `config.toml` and apply what can change live.
     SaveSettings(settings::Settings),
+    /// Read which server address is in use into `App::active_address`.
+    RefreshActiveAddress,
+    /// Ping the server at one address and report back with
+    /// `AppEvent::AddressChecked`, which carries the same `id`.
+    CheckAddress {
+        url: String,
+        id: u64,
+    },
 }
 
 impl Effect {
@@ -397,6 +414,12 @@ impl std::fmt::Debug for Effect {
             Self::LoadCover(id) => f.debug_tuple("LoadCover").field(id).finish(),
             Self::SaveSorts(s) => f.debug_tuple("SaveSorts").field(s).finish(),
             Self::SaveSettings(s) => f.debug_tuple("SaveSettings").field(s).finish(),
+            Self::RefreshActiveAddress => f.write_str("RefreshActiveAddress"),
+            Self::CheckAddress { url, id } => f
+                .debug_struct("CheckAddress")
+                .field("url", url)
+                .field("id", id)
+                .finish(),
         }
     }
 }
@@ -438,6 +461,18 @@ pub struct App {
     /// Options from the config that the settings menu changes. The runtime
     /// fills them in at startup and after a login.
     pub settings: settings::Settings,
+    /// The server address requests go to, as of the last time the address
+    /// list asked. `None` without a client.
+    pub active_address: Option<String>,
+    /// A line under the address list about the last change.
+    pub address_note: Option<String>,
+    /// The check of the address added last, while it is still the news.
+    /// Only its result replaces the note. An ID, not the URL, because the
+    /// same address can be removed and added again while an older check
+    /// is out.
+    pub pending_check: Option<u64>,
+    /// How many address checks have been sent, which numbers the next.
+    pub checks_sent: u64,
     /// The album art protocol this run started with.
     pub image_protocol_at_start: crate::ui::art::ProtocolChoice,
     pub status: Option<(String, Instant)>,
@@ -648,6 +683,20 @@ impl App {
                 self.set_long_status(msg);
                 Vec::new()
             }
+            AppEvent::AddressChecked { id, reachable } => {
+                if self.pending_check == Some(id) {
+                    self.pending_check = None;
+                    self.address_note = Some(
+                        if reachable {
+                            "Reachable"
+                        } else {
+                            "Couldn't reach it right now. Saved anyway."
+                        }
+                        .to_string(),
+                    );
+                }
+                Vec::new()
+            }
         }
     }
 
@@ -836,6 +885,7 @@ impl App {
             Popup::PlaylistPicker(picker) => self.picker_key(picker, key),
             Popup::Info(info) => (self.info_key(info, key), Vec::new()),
             Popup::Settings { sel } => self.settings_key(sel, key),
+            Popup::Addresses { sel } => self.addresses_key(sel, key),
         };
         self.popup = keep;
         effects

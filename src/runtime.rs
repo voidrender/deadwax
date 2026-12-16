@@ -259,9 +259,24 @@ fn save_settings(settings: &Settings, app: &mut App, ctx: &Ctx) {
         settings.apply_to(&mut config);
         config.save(&ctx.config_path)
     });
+    let mut list_changed = false;
+    if let Some(client) = current_client(&ctx.client) {
+        let rebuilt = client.with_alternate_list(&normalize_alternates(&settings.alternate_urls));
+        if rebuilt.alternates() != client.alternates() {
+            list_changed = true;
+            app.active_address = Some(rebuilt.active_url());
+            set_client(&ctx.client, Some(rebuilt));
+        }
+    }
     if let Err(e) = saved {
         tracing::warn!("saving settings failed: {e:#}");
         app.set_status(format!("Couldn't save settings: {e}"));
+        // The status fades, but the address list keeps its note. A failed
+        // save matters more there than whether the address answers.
+        if list_changed {
+            app.address_note = Some(format!("Couldn't save it: {e}"));
+            app.pending_check = None;
+        }
     }
 }
 
@@ -602,6 +617,20 @@ fn execute(effect: Effect, app: &mut App, ctx: &Ctx) {
         }
         // A few bytes, written in order so the last press wins.
         Effect::SaveSettings(settings) => save_settings(&settings, app, ctx),
+        Effect::RefreshActiveAddress => {
+            app.active_address = current_client(&ctx.client).map(|c| c.active_url());
+        }
+        Effect::CheckAddress { url, id } => {
+            let client = current_client(&ctx.client);
+            let tx = ctx.tx.clone();
+            tokio::spawn(async move {
+                let reachable = match client {
+                    Some(c) => c.reachable(&url).await,
+                    None => false,
+                };
+                let _ = tx.send(AppEvent::AddressChecked { id, reachable });
+            });
+        }
         Effect::SaveSorts(sorts) => {
             if let Some(path) = &ctx.sorts_path
                 && let Err(e) = sorts.save(path)
@@ -1088,12 +1117,18 @@ fn client_from_config(
     alternates: &[String],
     auth: Auth,
 ) -> Result<SubsonicClient, SubsonicError> {
-    let alternates: Vec<String> = alternates
+    Ok(SubsonicClient::new(server, username, auth)?
+        .with_alternates(&normalize_alternates(alternates)))
+}
+
+/// Alternate addresses as typed in `config.toml`, given a scheme where they
+/// lack one. Blank entries are dropped.
+fn normalize_alternates(alternates: &[String]) -> Vec<String> {
+    alternates
         .iter()
         .map(|u| normalize_server_url(u))
         .filter(|u| !u.is_empty())
-        .collect();
-    Ok(SubsonicClient::new(server, username, auth)?.with_alternates(&alternates))
+        .collect()
 }
 
 const UNREADABLE_CONFIG: &str = "Couldn't read the config file. Please log in again.";
@@ -2172,6 +2207,7 @@ mod tests {
             discord_status: DiscordStatus::Song,
             notifications: false,
             image_protocol: crate::ui::art::ProtocolChoice::Halfblocks,
+            alternate_urls: vec!["http://alt.example".into()],
         };
         save_settings(&off, &mut app, &ctx);
         assert!(matches!(
@@ -2184,6 +2220,7 @@ mod tests {
         assert_eq!(saved.image_protocol.as_deref(), Some("halfblocks"));
         assert_eq!(saved.username, "alice");
         assert_eq!(saved.discord_default_image, "custom");
+        assert_eq!(saved.alternate_urls, ["http://alt.example"]);
 
         assert_eq!(saved.discord_status, DiscordStatus::Song);
 
@@ -2219,6 +2256,154 @@ mod tests {
                 .unwrap()
                 .starts_with("Couldn't save settings")
         );
+    }
+
+    /// A context whose config file in `dir` holds a saved login.
+    fn settings_ctx(dir: &Path, client: Option<SubsonicClient>) -> Ctx {
+        let (player, _player_rx) = mpsc::unbounded_channel();
+        let (_snap_tx, snapshot) = watch::channel(PlayerSnapshot::default());
+        let (_events_tx, engine_events) = mpsc::unbounded_channel();
+        let mut ctx = Ctx::new(
+            Arc::new(RwLock::new(client)),
+            player,
+            snapshot,
+            engine_events,
+        );
+        ctx.config_path = dir.join("config.toml");
+        config("http://127.0.0.1:1", "alice")
+            .save(&ctx.config_path)
+            .unwrap();
+        ctx
+    }
+
+    #[test]
+    fn failed_address_save_replaces_the_note() {
+        let primary = "http://127.0.0.1:1";
+        let client = SubsonicClient::new(primary, "alice", Auth::Password("p".into())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = settings_ctx(dir.path(), Some(client));
+        std::fs::remove_file(&ctx.config_path).unwrap();
+        let mut app = App::logged_in(primary);
+        app.address_note = Some("Checking…".into());
+        app.pending_check = Some(1);
+        let settings = Settings {
+            alternate_urls: vec!["http://c.example".into()],
+            ..Settings::default()
+        };
+        save_settings(&settings, &mut app, &ctx);
+        let note = app.address_note.as_deref().unwrap();
+        assert!(note.starts_with("Couldn't save it: "), "{note}");
+        assert_eq!(app.pending_check, None);
+
+        // A failed save of another setting leaves the address note alone.
+        app.address_note = Some("Reachable".into());
+        save_settings(&settings, &mut app, &ctx);
+        assert_eq!(app.address_note.as_deref(), Some("Reachable"));
+    }
+
+    #[tokio::test]
+    async fn alternate_list_change_rebuilds_client_keeping_active() {
+        let dead = "http://127.0.0.1:1";
+        let b = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/rest/ping"))
+            .respond_with(wire(
+                serde_json::json!({"subsonic-response":{"status":"ok"}}),
+            ))
+            .mount(&b)
+            .await;
+        let client = SubsonicClient::new(dead, "alice", Auth::Password("p".into()))
+            .unwrap()
+            .with_alternates(&[b.uri()]);
+        client.ping().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = settings_ctx(dir.path(), Some(client));
+        let mut app = App::logged_in(dead);
+        let c = "http://c.example".to_string();
+        let settings = Settings {
+            alternate_urls: vec![b.uri(), c.clone()],
+            ..Settings::default()
+        };
+        save_settings(&settings, &mut app, &ctx);
+        let now = current_client(&ctx.client).unwrap();
+        assert_eq!(now.alternates(), [b.uri(), c.clone()]);
+        assert_eq!(now.active_url(), b.uri());
+        assert_eq!(app.active_address, Some(b.uri()));
+        let saved = Config::load(&ctx.config_path).unwrap().unwrap();
+        assert_eq!(saved.alternate_urls, [b.uri(), c]);
+    }
+
+    #[test]
+    fn unchanged_alternates_written_without_scheme_keep_the_client() {
+        let raw = vec!["c.example".to_string()];
+        let client = client_from_config(
+            "http://127.0.0.1:1",
+            "alice",
+            &raw,
+            Auth::Password("p".into()),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = settings_ctx(dir.path(), Some(client));
+        let mut app = App::logged_in("http://127.0.0.1:1");
+        let settings = Settings {
+            alternate_urls: raw,
+            ..Settings::default()
+        };
+        save_settings(&settings, &mut app, &ctx);
+        let now = current_client(&ctx.client).unwrap();
+        assert_eq!(now.alternates(), ["https://c.example"]);
+    }
+
+    #[test]
+    fn save_settings_without_client_only_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = settings_ctx(dir.path(), None);
+        let mut app = App::logged_in("http://127.0.0.1:1");
+        let settings = Settings {
+            alternate_urls: vec!["http://c.example".into()],
+            ..Settings::default()
+        };
+        save_settings(&settings, &mut app, &ctx);
+        assert!(current_client(&ctx.client).is_none());
+        assert_eq!(app.active_address, None);
+        let saved = Config::load(&ctx.config_path).unwrap().unwrap();
+        assert_eq!(saved.alternate_urls, ["http://c.example"]);
+    }
+
+    #[tokio::test]
+    async fn check_address_without_client_reports_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = settings_ctx(dir.path(), None);
+        let mut app = App::logged_in("http://127.0.0.1:1");
+        execute(
+            Effect::CheckAddress {
+                url: "http://c.example".into(),
+                id: 3,
+            },
+            &mut app,
+            &ctx,
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(1), ctx.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev,
+            AppEvent::AddressChecked {
+                id: 3,
+                reachable: false
+            }
+        ));
+    }
+
+    #[test]
+    fn stale_address_check_is_ignored() {
+        let mut app = App::logged_in("http://a.example");
+        app.handle_event(AppEvent::AddressChecked {
+            id: 1,
+            reachable: true,
+        });
+        assert_eq!(app.address_note, None);
     }
 
     fn snap_with(ids: &[&str]) -> PlayerSnapshot {

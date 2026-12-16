@@ -12,7 +12,10 @@ use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 
 const WIDTH: u16 = 52;
 /// Borders, padding, the rows, a blank row and the note row.
-const HEIGHT: u16 = 2 + 2 + 4 + 1 + 1;
+const HEIGHT: u16 = 2 + 2 + 5 + 1 + 1;
+
+/// The popup's width, shared with the address list it opens.
+pub const POPUP_WIDTH: u16 = WIDTH;
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App, sel: usize, hits: &mut HitMap) {
     let rect = centered(area, WIDTH.min(area.width), HEIGHT.min(area.height));
@@ -67,11 +70,15 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, sel: usize, hits: &mut Hit
 fn row_line(app: &App, row: Row, selected: bool, width: usize) -> Line<'static> {
     let s = &app.settings;
     let (value, on) = match row {
-        Row::Discord => (on_off(s.discord), s.discord),
+        Row::Discord => (on_off(s.discord).to_string(), s.discord),
         // Dimmed with presence, since it has no effect while presence is off.
-        Row::DiscordStatus => (s.discord_status.label(), s.discord),
-        Row::Notifications => (on_off(s.notifications), s.notifications),
-        Row::ImageProtocol => (protocol_label(s.image_protocol), true),
+        Row::DiscordStatus => (s.discord_status.label().to_string(), s.discord),
+        Row::Notifications => (on_off(s.notifications).to_string(), s.notifications),
+        Row::ImageProtocol => (protocol_label(s.image_protocol).to_string(), true),
+        Row::ServerAddresses => match s.alternate_urls.len() {
+            0 => ("None".to_string(), false),
+            n => (n.to_string(), true),
+        },
     };
     // The label on the left and the value on the right, with the label
     // cut short first when the popup is narrow.
@@ -127,6 +134,7 @@ mod tests {
         assert!(line("Discord status").contains("Artist"), "{text}");
         assert!(line("Notifications").contains("Off"), "{text}");
         assert!(line("Album art").contains("Auto"), "{text}");
+        assert!(line("Server addresses").contains("None"), "{text}");
         assert!(!text.contains("next start"), "{text}");
     }
 

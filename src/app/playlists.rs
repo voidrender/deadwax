@@ -81,8 +81,14 @@ impl PickerState {
 /// What a submitted text input is for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TextPurpose {
-    NewPlaylist { song_ids: Vec<String> },
-    RenamePlaylist { id: String },
+    NewPlaylist {
+        song_ids: Vec<String>,
+    },
+    RenamePlaylist {
+        id: String,
+    },
+    /// A new alternate address for the server, from the settings list.
+    AddServerAddress,
 }
 
 /// Where `song_id` first appears in `songs`.
@@ -631,7 +637,16 @@ impl App {
             return (keep(title, value, on_submit), effects);
         }
         match key.code {
+            KeyCode::Esc if on_submit == TextPurpose::AddServerAddress => (
+                Some(Popup::Addresses {
+                    sel: self.settings.alternate_urls.len() + 1,
+                }),
+                Vec::new(),
+            ),
             KeyCode::Esc => (None, Vec::new()),
+            KeyCode::Enter if on_submit == TextPurpose::AddServerAddress => {
+                self.submit_address(value)
+            }
             KeyCode::Enter => {
                 let name = value.trim().to_string();
                 if name.is_empty() {
@@ -643,6 +658,7 @@ impl App {
                         Effect::CreatePlaylist { name, song_ids }
                     }
                     TextPurpose::RenamePlaylist { id } => Effect::RenamePlaylist { id, name },
+                    TextPurpose::AddServerAddress => unreachable!("handled above"),
                 };
                 (None, vec![effect])
             }
