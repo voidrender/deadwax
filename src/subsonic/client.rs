@@ -88,6 +88,40 @@ impl SubsonicClient {
         }
     }
 
+    /// The same client with `urls` as its alternates in place of the old
+    /// ones, checked the same way as in `with_alternates`. Requests keep
+    /// going to the address in use if the new list still has it, and go to
+    /// the primary otherwise.
+    #[must_use]
+    pub fn with_alternate_list(&self, urls: &[String]) -> Self {
+        let active = self.active_url();
+        let primary = Self {
+            bases: Arc::from([self.bases[0].clone()]),
+            probe: Arc::new(tokio::sync::Mutex::new(())),
+            ..self.clone()
+        };
+        let client = primary.with_alternates(urls);
+        let index = client.bases.iter().position(|b| *b == active).unwrap_or(0);
+        client.active.store(index, Ordering::SeqCst);
+        client
+    }
+
+    /// The alternate addresses, without the primary.
+    pub fn alternates(&self) -> &[String] {
+        &self.bases[1..]
+    }
+
+    /// Whether the server answers a ping at `base`. Doesn't change the
+    /// address in use.
+    pub async fn reachable(&self, base: &str) -> bool {
+        self.http
+            .get(format!("{}/rest/ping", base.trim_end_matches('/')))
+            .query(&self.query(&[]))
+            .send()
+            .await
+            .is_ok()
+    }
+
     /// The primary address. It names the login, so it stays the same when
     /// requests move to an alternate.
     pub fn server_url(&self) -> &str {
@@ -178,12 +212,7 @@ impl SubsonicClient {
 
     /// Whether the address at `index` gives any response to a ping.
     async fn answers(&self, index: usize) -> bool {
-        self.http
-            .get(format!("{}/rest/ping", self.bases[index]))
-            .query(&self.query(&[]))
-            .send()
-            .await
-            .is_ok()
+        self.reachable(&self.bases[index]).await
     }
 
     fn switch_to(&self, index: usize) {
@@ -427,7 +456,7 @@ impl SubsonicClient {
 }
 
 /// Whether `url` parses as an http(s) URL with a host.
-fn is_http_url(url: &str) -> bool {
+pub fn is_http_url(url: &str) -> bool {
     Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
 }
 
@@ -1074,5 +1103,38 @@ mod tests {
             matches!(err, SubsonicError::Api { code: 70, .. }),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn alternate_list_replaces_alternates() {
+        let c = with_alts("http://a", &["http://b".into(), "http://c".into()]);
+        let c = c.with_alternate_list(&["http://d".into()]);
+        assert_eq!(c.alternates(), ["http://d".to_string()]);
+        assert_eq!(c.server_url(), "http://a");
+    }
+
+    #[test]
+    fn alternate_list_keeps_active_address() {
+        let c = with_alts("http://a", &["http://b".into(), "http://c".into()]);
+        c.switch_to(2);
+        let c = c.with_alternate_list(&["http://c".into(), "http://d".into()]);
+        assert_eq!(c.active_url(), "http://c");
+    }
+
+    #[test]
+    fn removing_active_alternate_falls_back_to_primary() {
+        let c = with_alts("http://a", &["http://b".into()]);
+        c.switch_to(1);
+        let c = c.with_alternate_list(&[]);
+        assert_eq!(c.active_url(), "http://a");
+    }
+
+    #[tokio::test]
+    async fn reachable_reports_answer_without_switching() {
+        let alt = ping_server(1).await;
+        let c = with_alts(DEAD2, &[alt.uri()]);
+        assert!(c.reachable(&alt.uri()).await);
+        assert!(!c.reachable(DEAD).await);
+        assert_eq!(c.active_url(), DEAD2);
     }
 }
