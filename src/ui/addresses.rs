@@ -4,15 +4,17 @@ use super::theme;
 use super::widgets::{centered, display_width, truncate};
 use crate::app::App;
 use crate::app::login::normalize_server_url;
-use crate::app::mouse::{HitMap, List, Target};
+use crate::app::mouse::{HitMap, List, Target, fingerprint};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 
-/// Borders, padding, a blank row and the note row, around the list.
-const CHROME: usize = 2 + 2 + 1 + 1;
+/// The blank row and the note row under the list.
+const BELOW: usize = 2;
+/// Borders and padding, around the list and the rows under it.
+const CHROME: usize = 2 + 2 + BELOW;
 const PRIMARY_TAG: &str = "primary ";
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App, sel: usize, hits: &mut HitMap) {
@@ -48,9 +50,21 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, sel: usize, hits: &mut Hit
     }
 
     let width = usize::from(inner.width);
+    // The rows under the list stay in view, so the note can be read while
+    // a long list scrolls.
+    let height = usize::from(inner.height)
+        .saturating_sub(BELOW)
+        .clamp(1, rows);
+    let urls = std::iter::once(app.server.as_str()).chain(alternates.iter().map(String::as_str));
+    let offset = hits.scroll(
+        List::Addresses,
+        sel,
+        rows,
+        height,
+        fingerprint(urls.clone()),
+    );
     let active = app.active_address.as_deref();
-    let mut lines: Vec<Line> = std::iter::once(app.server.as_str())
-        .chain(alternates.iter().map(String::as_str))
+    let mut lines: Vec<Line> = urls
         .enumerate()
         .map(|(i, url)| {
             let tag = if i == 0 { PRIMARY_TAG } else { "" };
@@ -69,6 +83,7 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, sel: usize, hits: &mut Hit
         format!("{:<width$}", "   + Add address…"),
         add_style,
     ));
+    let mut lines: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
     lines.push(Line::raw(""));
     if let Some(note) = &app.address_note {
         lines.push(Line::styled(
@@ -78,14 +93,14 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, sel: usize, hits: &mut Hit
     }
     frame.render_widget(Paragraph::new(lines), inner);
     let list = Rect {
-        height: u16::try_from(rows).unwrap_or(u16::MAX),
+        height: u16::try_from(height).unwrap_or(u16::MAX),
         ..inner
     };
     hits.add(
         list.intersection(inner),
         Target::Rows {
             list: List::Addresses,
-            first: 0,
+            first: offset,
         },
     );
 }
@@ -156,6 +171,23 @@ mod tests {
         app.popup = Some(Popup::Addresses { sel: 0 });
         let text = render(&mut app, 80, 24);
         assert!(text.contains("● b.example"), "{text}");
+    }
+
+    #[test]
+    fn long_lists_scroll_to_the_selection() {
+        let mut app = App::logged_in("https://home.lan");
+        app.settings.alternate_urls = (0..25).map(|i| format!("https://alt{i}.example")).collect();
+        app.address_note = Some("Reachable".into());
+        app.popup = Some(Popup::Addresses { sel: 0 });
+        let text = render(&mut app, 80, 24);
+        assert!(text.contains("https://home.lan"), "{text}");
+
+        app.popup = Some(Popup::Addresses { sel: 26 });
+        let text = render(&mut app, 80, 24);
+        assert!(text.contains("+ Add address…"), "{text}");
+        assert!(text.contains("https://alt24.example"), "{text}");
+        assert!(text.contains("Reachable"), "{text}");
+        assert!(!text.contains("https://home.lan"), "{text}");
     }
 
     #[test]
