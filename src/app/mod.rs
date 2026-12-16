@@ -81,6 +81,10 @@ pub enum Popup {
     Settings {
         sel: usize,
     },
+    /// The server's addresses, opened from settings, with the selected row.
+    Addresses {
+        sel: usize,
+    },
 }
 
 /// Results of async work spawned by the runtime. The task that issues a
@@ -666,7 +670,9 @@ impl App {
                 Vec::new()
             }
             AppEvent::AddressChecked { url, reachable } => {
-                if self.settings.alternate_urls.contains(&url) {
+                if matches!(self.popup, Some(Popup::Addresses { .. }))
+                    && self.settings.alternate_urls.contains(&url)
+                {
                     self.address_note = Some(
                         if reachable {
                             "Reachable"
@@ -866,6 +872,7 @@ impl App {
             Popup::PlaylistPicker(picker) => self.picker_key(picker, key),
             Popup::Info(info) => (self.info_key(info, key), Vec::new()),
             Popup::Settings { sel } => self.settings_key(sel, key),
+            Popup::Addresses { sel } => self.addresses_key(sel, key),
         };
         self.popup = keep;
         effects

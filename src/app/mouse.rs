@@ -29,6 +29,7 @@ pub enum List {
     Queue,
     Picker,
     Settings,
+    Addresses,
 }
 
 /// What a click on a recorded area selects.
@@ -298,7 +299,7 @@ impl App {
                 }
                 _ => (false, Vec::new()),
             },
-            List::Picker | List::Settings => (false, Vec::new()),
+            List::Picker | List::Settings | List::Addresses => (false, Vec::new()),
         }
     }
 
@@ -311,6 +312,13 @@ impl App {
         match (list, &mut self.popup) {
             (List::Picker, Some(Popup::PlaylistPicker(picker))) => picker.click(row),
             (List::Settings, Some(Popup::Settings { sel })) if row < ROWS.len() => {
+                *sel = row;
+                true
+            }
+            // The primary, each alternate and the add row.
+            (List::Addresses, Some(Popup::Addresses { sel }))
+                if row < self.settings.alternate_urls.len() + 2 =>
+            {
                 *sel = row;
                 true
             }
@@ -327,7 +335,7 @@ impl App {
         let Some((_, Target::Pane(list) | Target::Rows { list, .. })) = self.hits.at(x, y) else {
             return;
         };
-        let in_popup = matches!(list, List::Picker | List::Settings);
+        let in_popup = matches!(list, List::Picker | List::Settings | List::Addresses);
         if in_popup == self.popup.is_some() {
             self.hits.scroll_by(list, rows);
         }
@@ -783,6 +791,17 @@ mod tests {
         // Headers are not selectable.
         click_text(&mut app, "Songs");
         assert_eq!(app.search.selected_song().map(|s| s.id.as_str()), Some("2"));
+    }
+
+    #[test]
+    fn clicks_select_rows_in_the_address_list() {
+        let mut app = library_app();
+        app.settings.alternate_urls = vec!["https://alt.example".into()];
+        app.popup = Some(Popup::Addresses { sel: 0 });
+        click_text(&mut app, "alt.example");
+        assert_eq!(app.popup, Some(Popup::Addresses { sel: 1 }));
+        click_text(&mut app, "Add address");
+        assert_eq!(app.popup, Some(Popup::Addresses { sel: 2 }));
     }
 
     #[test]
