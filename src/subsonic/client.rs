@@ -135,21 +135,19 @@ impl SubsonicClient {
             Err(e) if is_unreachable(&e) && self.bases.len() > 1 => e,
             other => return other.map_err(Into::into),
         };
-        let replay = first.is_connect();
+        let refused = first.is_connect();
+        let mut replay = refused;
+        let mut error = first;
         let _probe = self.probe.lock().await;
         let now = self.active.load(Ordering::SeqCst);
-        if replay && now != start {
-            // Another request already switched while this one waited.
-            match build(&self.bases[now]).send().await {
-                Err(e) if is_unreachable(&e) => {}
-                other => return other.map_err(Into::into),
-            }
-        }
-        if !replay && self.answers(now).await {
-            return Err(first.into());
-        }
         let n = self.bases.len();
-        for i in (1..n).map(|k| (now + k) % n) {
+        // The active address first, since another request may have moved
+        // it, then the rest in order. An address that refused the request
+        // is not worth sending it to again.
+        let candidates = (0..n)
+            .map(|k| (now + k) % n)
+            .filter(|&i| !(refused && i == start));
+        for i in candidates {
             if !replay {
                 if self.answers(i).await {
                     self.switch_to(i);
@@ -158,14 +156,24 @@ impl SubsonicClient {
                 continue;
             }
             match build(&self.bases[i]).send().await {
-                Err(e) if is_unreachable(&e) => {}
+                Err(e) if e.is_connect() => {}
+                Err(e) if e.is_timeout() => {
+                    // This address got the request and may have applied it,
+                    // so it goes nowhere else. Stay here if it still answers.
+                    replay = false;
+                    error = e;
+                    if self.answers(i).await {
+                        self.switch_to(i);
+                        break;
+                    }
+                }
                 other => {
                     self.switch_to(i);
                     return other.map_err(Into::into);
                 }
             }
         }
-        Err(first.into())
+        Err(error.into())
     }
 
     /// Whether the address at `index` gives any response to a ping.
@@ -179,7 +187,9 @@ impl SubsonicClient {
     }
 
     fn switch_to(&self, index: usize) {
-        self.active.store(index, Ordering::SeqCst);
+        if self.active.swap(index, Ordering::SeqCst) == index {
+            return;
+        }
         let host = Url::parse(&self.bases[index])
             .ok()
             .and_then(|u| u.host_str().map(str::to_string))
@@ -738,6 +748,37 @@ mod tests {
         let c = slow_client(&primary.uri(), &alt.uri());
         c.call_unit("updatePlaylist", &[]).await.unwrap_err();
         assert_eq!(c.active_url(), alt.uri());
+    }
+
+    #[tokio::test]
+    async fn timeout_on_replay_stops_replaying() {
+        let slow = MockServer::start().await;
+        Mock::given(path("/rest/updatePlaylist"))
+            .respond_with(ok().set_delay(Duration::from_secs(2)))
+            .expect(1)
+            .mount(&slow)
+            .await;
+        Mock::given(path("/rest/ping"))
+            .respond_with(ok())
+            .mount(&slow)
+            .await;
+        let last = MockServer::start().await;
+        Mock::given(path("/rest/updatePlaylist"))
+            .respond_with(ok())
+            .expect(0)
+            .mount(&last)
+            .await;
+        let c = SubsonicClient::with_timeout(
+            DEAD,
+            "alice",
+            Auth::Password("p".into()),
+            Duration::from_millis(300),
+        )
+        .unwrap()
+        .with_alternates(&[slow.uri(), last.uri()]);
+        let err = c.call_unit("updatePlaylist", &[]).await.unwrap_err();
+        assert!(matches!(err, SubsonicError::Network(_)), "{err:?}");
+        assert_eq!(c.active_url(), slow.uri());
     }
 
     #[tokio::test]
