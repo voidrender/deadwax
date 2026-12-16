@@ -6,7 +6,7 @@ use crossterm::terminal::{
 use deadwax::config::Config;
 use deadwax::credentials::{CredentialStore, KeyringBackend};
 use deadwax::player::mpv::{MpvBackend, mpv_available};
-use deadwax::player::{UrlFor, spawn_engine};
+use deadwax::player::{Reprobe, UrlFor, spawn_engine};
 use deadwax::runtime::{self, Ctx, SharedClient};
 use deadwax::ui::art::{self, ProtocolChoice};
 use deadwax::{instance, logging, paths};
@@ -98,7 +98,21 @@ async fn run() -> anyhow::Result<()> {
                 .unwrap_or_default()
         })
     };
-    let engine = spawn_engine(backend, backend_events, url_for);
+    // Asks the client in use whether the server moved to another address,
+    // so the engine can retry a stream that failed.
+    let reprobe: Reprobe = {
+        let shared = shared.clone();
+        Arc::new(move |url| {
+            let client = runtime::current_client(&shared);
+            Box::pin(async move {
+                match client {
+                    Some(c) => c.recover_stream(&url).await,
+                    None => false,
+                }
+            })
+        })
+    };
+    let engine = spawn_engine(backend, backend_events, url_for, reprobe);
     let ctx = Ctx::new(shared, engine.commands, engine.snapshot, engine.events);
 
     install_panic_hook();

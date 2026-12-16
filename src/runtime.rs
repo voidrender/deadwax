@@ -1,5 +1,5 @@
 use crate::app::library::ALL_ALBUMS_ID;
-use crate::app::login::login_error_message;
+use crate::app::login::{login_error_message, normalize_server_url};
 use crate::app::playlists::songs_label;
 use crate::app::search::SEARCH_LIMIT;
 use crate::app::settings::Settings;
@@ -887,8 +887,20 @@ async fn login(
     username: String,
     password: String,
 ) -> Result<ApiResult, String> {
-    let client = SubsonicClient::new(&server, &username, Auth::Password(password.clone()))
-        .map_err(|e| login_error_message(&e))?;
+    // Alternates in the config belong to the server they were set up for.
+    let alternates = Config::load(config_path)
+        .ok()
+        .flatten()
+        .filter(|c| c.server_url == server)
+        .map(|c| c.alternate_urls)
+        .unwrap_or_default();
+    let client = client_from_config(
+        &server,
+        &username,
+        &alternates,
+        Auth::Password(password.clone()),
+    )
+    .map_err(|e| login_error_message(&e))?;
     client.ping().await.map_err(|e| login_error_message(&e))?;
 
     let credentials_path = credentials_path.to_path_buf();
@@ -919,12 +931,19 @@ fn save_config(path: &Path, server: &str, username: &str) -> anyhow::Result<()> 
     });
     let config = match existing {
         Some(c) => Config {
+            // Alternates belong to the server they were set up for.
+            alternate_urls: if c.server_url == server {
+                c.alternate_urls.clone()
+            } else {
+                Vec::new()
+            },
             server_url: server.to_string(),
             username: username.to_string(),
             ..c
         },
         None => Config {
             server_url: server.to_string(),
+            alternate_urls: Vec::new(),
             username: username.to_string(),
             discord: true,
             notifications: true,
@@ -1035,7 +1054,12 @@ pub fn startup<S: SecretBackend>(
     if !config.username.is_empty() {
         match store.load(&config.server_url, &config.username) {
             Ok(Some(auth)) => {
-                match SubsonicClient::new(&config.server_url, &config.username, auth) {
+                match client_from_config(
+                    &config.server_url,
+                    &config.username,
+                    &config.alternate_urls,
+                    auth,
+                ) {
                     Ok(client) => return (App::logged_in(client.server_url()), Some(client)),
                     Err(e) => {
                         tracing::warn!("saved login unusable: {e}");
@@ -1053,6 +1077,23 @@ pub fn startup<S: SecretBackend>(
     let mut app = App::login_screen(&config.server_url, &config.username);
     app.login.warning = warning.map(str::to_string);
     (app, None)
+}
+
+/// Builds a client for `server` that also knows the server's alternate
+/// addresses. Alternates are normalized like the login form normalizes the
+/// server URL, and blank ones are dropped.
+fn client_from_config(
+    server: &str,
+    username: &str,
+    alternates: &[String],
+    auth: Auth,
+) -> Result<SubsonicClient, SubsonicError> {
+    let alternates: Vec<String> = alternates
+        .iter()
+        .map(|u| normalize_server_url(u))
+        .filter(|u| !u.is_empty())
+        .collect();
+    Ok(SubsonicClient::new(server, username, auth)?.with_alternates(&alternates))
 }
 
 const UNREADABLE_CONFIG: &str = "Couldn't read the config file. Please log in again.";
@@ -1566,6 +1607,7 @@ mod tests {
     fn config(server: &str, user: &str) -> Config {
         Config {
             server_url: server.into(),
+            alternate_urls: Vec::new(),
             username: user.into(),
             discord: true,
             notifications: true,
@@ -1703,6 +1745,71 @@ mod tests {
             Config::load(&path).unwrap().unwrap(),
             config("https://new.example", "alice")
         );
+    }
+
+    #[test]
+    fn alternates_are_normalized_and_deduped() {
+        let c = client_from_config(
+            "https://a.example",
+            "u",
+            &[
+                "  b.example/ ".into(),
+                String::new(),
+                "https://a.example".into(),
+            ],
+            Auth::Password("p".into()),
+        )
+        .unwrap();
+        assert_eq!(c.urls(), ["https://a.example", "https://b.example"]);
+    }
+
+    #[test]
+    fn startup_uses_config_alternates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config {
+            alternate_urls: vec!["https://t.ts.net".into()],
+            ..config("https://m.example", "alice")
+        }
+        .save(&path)
+        .unwrap();
+        let store = CredentialStore::new(MemSecrets::default(), dir.path().join("c.toml"));
+        store.save("https://m.example", "alice", "pw").unwrap();
+        let (_, client) = startup(&path, &store);
+        assert_eq!(
+            client.unwrap().urls(),
+            ["https://m.example", "https://t.ts.net"]
+        );
+    }
+
+    #[test]
+    fn save_config_keeps_alternates_for_same_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config {
+            alternate_urls: vec!["https://t.ts.net".into()],
+            ..config("https://m.example", "bob")
+        }
+        .save(&path)
+        .unwrap();
+        save_config(&path, "https://m.example", "alice").unwrap();
+        let c = Config::load(&path).unwrap().unwrap();
+        assert_eq!(c.alternate_urls, ["https://t.ts.net"]);
+    }
+
+    #[test]
+    fn login_to_other_server_drops_alternates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config {
+            alternate_urls: vec!["https://t.ts.net".into()],
+            ..config("https://m.example", "bob")
+        }
+        .save(&path)
+        .unwrap();
+        save_config(&path, "https://other.example", "alice").unwrap();
+        let c = Config::load(&path).unwrap().unwrap();
+        assert!(c.alternate_urls.is_empty());
     }
 
     #[test]
