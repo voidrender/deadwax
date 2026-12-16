@@ -3,6 +3,7 @@
 use super::theme;
 use super::widgets::{centered, display_width, truncate};
 use crate::app::App;
+use crate::app::login::normalize_server_url;
 use crate::app::mouse::{HitMap, List, Target};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -53,7 +54,10 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App, sel: usize, hits: &mut Hit
         .enumerate()
         .map(|(i, url)| {
             let tag = if i == 0 { PRIMARY_TAG } else { "" };
-            address_line(url, Some(url) == active, tag, i == sel, width)
+            // Hand-written config entries may lack a scheme, while the
+            // client's address has one.
+            let in_use = active == Some(normalize_server_url(url).as_str());
+            address_line(url, in_use, tag, i == sel, width)
         })
         .collect();
     let add_style = if sel == rows - 1 {
@@ -142,6 +146,16 @@ mod tests {
         line("+ Add address…");
         line("Server addresses");
         line("Reachable");
+    }
+
+    #[test]
+    fn marks_an_alternate_written_without_a_scheme() {
+        let mut app = App::logged_in("https://home.lan");
+        app.settings.alternate_urls = vec!["b.example/".into()];
+        app.active_address = Some("https://b.example".into());
+        app.popup = Some(Popup::Addresses { sel: 0 });
+        let text = render(&mut app, 80, 24);
+        assert!(text.contains("● b.example"), "{text}");
     }
 
     #[test]
