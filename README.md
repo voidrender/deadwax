@@ -94,6 +94,7 @@ The config file is `$XDG_CONFIG_HOME/deadwax/config.toml`, or `~/.config/deadwax
 | Key | Default | Meaning |
 |---|---|---|
 | `server_url` | none (required) | Base URL of your server |
+| `alternate_urls` | none | Other addresses for the same server, such as a Tailscale name. When the address in use stops answering, Deadwax switches to one that answers |
 | `username` | none (required) | Login name |
 | `discord` | `true` | Set to `false` to turn off Discord presence |
 | `discord_status` | `artist` | What your status in the Discord member list shows: `artist`, `album`, or `song` |
@@ -109,6 +110,17 @@ server_url = "https://music.example.com"
 username = "alice"
 image_protocol = "kitty"
 ```
+
+### Alternate addresses
+
+If your server has more than one address, such as `music.lan` at home and a Tailscale name for when you're away, list the others in `alternate_urls`:
+
+```toml
+server_url = "http://music.lan:4533"
+alternate_urls = ["https://music.tailnet-name.ts.net"]
+```
+
+Deadwax starts with `server_url`. When a request or a stream can't reach the address in use, it tries the others in order and stays on the first one that answers. A track that failed because of the switch starts again on the new address. The saved login stays tied to `server_url`, so switching addresses doesn't log you out. Logging in to a different server clears the list.
 
 ## Discord presence
 

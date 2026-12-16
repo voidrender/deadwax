@@ -94,6 +94,11 @@ impl SubsonicClient {
         &self.bases[0]
     }
 
+    #[cfg(test)]
+    pub(crate) fn urls(&self) -> &[String] {
+        &self.bases
+    }
+
     /// The address requests currently go to.
     pub fn active_url(&self) -> String {
         self.bases[self.active.load(Ordering::SeqCst)].clone()

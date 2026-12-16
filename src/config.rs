@@ -67,6 +67,11 @@ impl DiscordStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub server_url: String,
+    /// Other addresses for the same server, such as a Tailscale name.
+    /// Requests move to one of them when the address in use stops
+    /// answering. `server_url` still names the login.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternate_urls: Vec<String>,
     pub username: String,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub discord: bool,
@@ -128,6 +133,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let c = Config {
             server_url: "https://music.example".into(),
+            alternate_urls: vec!["https://music.tailnet.example".into()],
             username: "alice".into(),
             discord: false,
             notifications: false,
@@ -203,6 +209,20 @@ mod tests {
         assert_eq!(c.discord_status, DiscordStatus::Artist);
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(!text.contains("discord_status"), "{text}");
+    }
+
+    #[test]
+    fn alternate_urls_default_empty_and_not_written() {
+        let c = parse("");
+        assert!(c.alternate_urls.is_empty());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("alternate_urls"), "{text}");
+    }
+
+    #[test]
+    fn alternate_urls_round_trip() {
+        let c = parse("alternate_urls = [\"https://t.ts.net\"]");
+        assert_eq!(c.alternate_urls, ["https://t.ts.net"]);
     }
 
     #[test]
