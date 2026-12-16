@@ -241,6 +241,8 @@ impl<B: AudioBackend> Engine<B> {
             PlayerCommand::Restore(saved) => {
                 let (position, volume) = (saved.position, saved.volume);
                 self.queue = Queue::from_persisted(saved);
+                // The new queue numbers its items from zero again.
+                self.retried_uid = None;
                 self.set_volume(volume, &mut ev).await;
                 if self.queue.current().is_some() {
                     self.play_current(Some(position), true, &mut ev).await;
@@ -1062,6 +1064,31 @@ mod tests {
         assert_eq!(ev, []);
         assert_eq!(*seen.lock().unwrap(), ["u:1"]);
         assert_eq!(e.backend.calls, [load("u:1", PLAY), append("u:2")]);
+    }
+
+    #[tokio::test]
+    async fn restored_queue_gets_its_own_retry() {
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let mut e = switching(playing(3).await, Arc::clone(&seen));
+        e.handle_backend(ended(1, EndReason::Error("refused".into())))
+            .await;
+        e.handle_command(PlayerCommand::Clear).await;
+        e.handle_command(PlayerCommand::Restore(PersistedQueue {
+            songs: songs(3),
+            order: vec![0, 1, 2],
+            current: Some(0),
+            position: 0.0,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume: 100,
+            account: String::new(),
+        }))
+        .await;
+        let ev = e
+            .handle_backend(ended(5, EndReason::Error("refused".into())))
+            .await;
+        assert_eq!(ev, []);
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
