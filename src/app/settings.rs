@@ -260,14 +260,16 @@ impl App {
         }
         self.settings.alternate_urls.push(url.clone());
         self.address_note = Some("Checking…".into());
-        self.pending_check = Some(url.clone());
+        self.checks_sent += 1;
+        let id = self.checks_sent;
+        self.pending_check = Some(id);
         (
             Some(Popup::Addresses {
                 sel: self.settings.alternate_urls.len(),
             }),
             vec![
                 Effect::SaveSettings(self.settings.clone()),
-                Effect::CheckAddress(url),
+                Effect::CheckAddress { url, id },
             ],
         )
     }
@@ -436,7 +438,7 @@ mod tests {
             fx,
             [
                 Effect::SaveSettings(app.settings.clone()),
-                Effect::CheckAddress(url)
+                Effect::CheckAddress { url, id: 1 }
             ]
         );
     }
@@ -497,33 +499,42 @@ mod tests {
         assert_eq!(sel(&app), Some(ROWS.len() - 1));
     }
 
+    fn checked(id: u64) -> AppEvent {
+        AppEvent::AddressChecked {
+            id,
+            reachable: true,
+        }
+    }
+
+    /// Adds tail.example and returns the ID of the check it sends.
+    fn add_tail(app: &mut App) -> u64 {
+        key(app, KeyCode::Char('a'));
+        type_text(app, "tail.example");
+        key(app, KeyCode::Enter)
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::CheckAddress { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap()
+    }
+
     #[test]
     fn address_check_note_follows_the_pending_address() {
-        let checked = |url: &str| AppEvent::AddressChecked {
-            url: url.into(),
-            reachable: true,
-        };
-        let tail = "https://tail.example";
-        let add = |app: &mut App| {
-            key(app, KeyCode::Char('a'));
-            type_text(app, "tail.example");
-            key(app, KeyCode::Enter);
-        };
-
         // A result that lands while the next prompt is open still counts.
         let mut app = with_list();
-        add(&mut app);
+        let id = add_tail(&mut app);
         key(&mut app, KeyCode::Char('a'));
-        app.handle_event(checked(tail));
+        app.handle_event(checked(id));
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.address_note.as_deref(), Some("Reachable"));
 
         // A removal since then wins over the late result.
         let mut app = with_list();
-        add(&mut app);
+        let id = add_tail(&mut app);
         key(&mut app, KeyCode::Up);
         key(&mut app, KeyCode::Char('d'));
-        app.handle_event(checked(tail));
+        app.handle_event(checked(id));
         assert_eq!(
             app.address_note.as_deref(),
             Some("Removed https://alt.example")
@@ -531,15 +542,27 @@ mod tests {
 
         // Reopening the list drops a check from before.
         let mut app = with_list();
-        add(&mut app);
+        let id = add_tail(&mut app);
         key(&mut app, KeyCode::Esc);
         key(&mut app, KeyCode::Enter);
-        app.handle_event(checked(tail));
+        app.handle_event(checked(id));
         assert_eq!(app.address_note, None);
 
-        // A result for an address that wasn't just added is ignored.
+        // A result for a check that wasn't just sent is ignored.
         let mut app = with_list();
-        app.handle_event(checked(ALT));
+        app.handle_event(checked(7));
         assert_eq!(app.address_note, None);
+    }
+
+    #[test]
+    fn readding_an_address_ignores_its_first_check() {
+        let mut app = with_list();
+        let first = add_tail(&mut app);
+        key(&mut app, KeyCode::Char('d'));
+        let second = add_tail(&mut app);
+        app.handle_event(checked(first));
+        assert_eq!(app.address_note.as_deref(), Some("Checking…"));
+        app.handle_event(checked(second));
+        assert_eq!(app.address_note.as_deref(), Some("Reachable"));
     }
 }

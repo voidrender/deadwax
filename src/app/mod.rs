@@ -250,7 +250,7 @@ pub enum AppEvent {
     Status(String),
     /// Whether the server answered at an address added in settings.
     AddressChecked {
-        url: String,
+        id: u64,
         reachable: bool,
     },
 }
@@ -323,8 +323,11 @@ pub enum Effect {
     /// Read which server address is in use into `App::active_address`.
     RefreshActiveAddress,
     /// Ping the server at one address and report back with
-    /// `AppEvent::AddressChecked`.
-    CheckAddress(String),
+    /// `AppEvent::AddressChecked`, which carries the same `id`.
+    CheckAddress {
+        url: String,
+        id: u64,
+    },
 }
 
 impl Effect {
@@ -412,7 +415,11 @@ impl std::fmt::Debug for Effect {
             Self::SaveSorts(s) => f.debug_tuple("SaveSorts").field(s).finish(),
             Self::SaveSettings(s) => f.debug_tuple("SaveSettings").field(s).finish(),
             Self::RefreshActiveAddress => f.write_str("RefreshActiveAddress"),
-            Self::CheckAddress(url) => f.debug_tuple("CheckAddress").field(url).finish(),
+            Self::CheckAddress { url, id } => f
+                .debug_struct("CheckAddress")
+                .field("url", url)
+                .field("id", id)
+                .finish(),
         }
     }
 }
@@ -459,9 +466,13 @@ pub struct App {
     pub active_address: Option<String>,
     /// A line under the address list about the last change.
     pub address_note: Option<String>,
-    /// The address added last, while its check is still the news. Only
-    /// its result replaces the note.
-    pub pending_check: Option<String>,
+    /// The check of the address added last, while it is still the news.
+    /// Only its result replaces the note. An ID, not the URL, because the
+    /// same address can be removed and added again while an older check
+    /// is out.
+    pub pending_check: Option<u64>,
+    /// How many address checks have been sent, which numbers the next.
+    pub checks_sent: u64,
     /// The album art protocol this run started with.
     pub image_protocol_at_start: crate::ui::art::ProtocolChoice,
     pub status: Option<(String, Instant)>,
@@ -672,8 +683,8 @@ impl App {
                 self.set_long_status(msg);
                 Vec::new()
             }
-            AppEvent::AddressChecked { url, reachable } => {
-                if self.pending_check.as_ref() == Some(&url) {
+            AppEvent::AddressChecked { id, reachable } => {
+                if self.pending_check == Some(id) {
                     self.pending_check = None;
                     self.address_note = Some(
                         if reachable {

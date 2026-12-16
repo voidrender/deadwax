@@ -612,7 +612,7 @@ fn execute(effect: Effect, app: &mut App, ctx: &Ctx) {
         Effect::RefreshActiveAddress => {
             app.active_address = current_client(&ctx.client).map(|c| c.active_url());
         }
-        Effect::CheckAddress(url) => {
+        Effect::CheckAddress { url, id } => {
             let client = current_client(&ctx.client);
             let tx = ctx.tx.clone();
             tokio::spawn(async move {
@@ -620,7 +620,7 @@ fn execute(effect: Effect, app: &mut App, ctx: &Ctx) {
                     Some(c) => c.reachable(&url).await,
                     None => false,
                 };
-                let _ = tx.send(AppEvent::AddressChecked { url, reachable });
+                let _ = tx.send(AppEvent::AddressChecked { id, reachable });
             });
         }
         Effect::SaveSorts(sorts) => {
@@ -2343,7 +2343,10 @@ mod tests {
         let mut ctx = settings_ctx(dir.path(), None);
         let mut app = App::logged_in("http://127.0.0.1:1");
         execute(
-            Effect::CheckAddress("http://c.example".into()),
+            Effect::CheckAddress {
+                url: "http://c.example".into(),
+                id: 3,
+            },
             &mut app,
             &ctx,
         );
@@ -2353,7 +2356,10 @@ mod tests {
             .unwrap();
         assert!(matches!(
             ev,
-            AppEvent::AddressChecked { ref url, reachable: false } if url == "http://c.example"
+            AppEvent::AddressChecked {
+                id: 3,
+                reachable: false
+            }
         ));
     }
 
@@ -2361,7 +2367,7 @@ mod tests {
     fn stale_address_check_is_ignored() {
         let mut app = App::logged_in("http://a.example");
         app.handle_event(AppEvent::AddressChecked {
-            url: "http://gone.example".into(),
+            id: 1,
             reachable: true,
         });
         assert_eq!(app.address_note, None);
