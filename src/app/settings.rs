@@ -15,6 +15,9 @@ pub struct Settings {
     /// Applies on the next start, since detecting it means querying the
     /// terminal, which can't happen while the app reads keys.
     pub image_protocol: ProtocolChoice,
+    /// Other addresses for the server, tried when the one in use can't be
+    /// reached.
+    pub alternate_urls: Vec<String>,
 }
 
 impl Default for Settings {
@@ -24,6 +27,7 @@ impl Default for Settings {
             discord_status: DiscordStatus::default(),
             notifications: true,
             image_protocol: ProtocolChoice::Auto,
+            alternate_urls: Vec::new(),
         }
     }
 }
@@ -35,6 +39,7 @@ impl Settings {
             discord_status: c.discord_status,
             notifications: c.notifications,
             image_protocol: parse_protocol(c.image_protocol.as_deref()),
+            alternate_urls: c.alternate_urls.clone(),
         }
     }
 
@@ -44,6 +49,7 @@ impl Settings {
         c.discord_status = self.discord_status;
         c.notifications = self.notifications;
         c.image_protocol = protocol_value(self.image_protocol).map(str::to_string);
+        c.alternate_urls.clone_from(&self.alternate_urls);
     }
 }
 
@@ -251,6 +257,7 @@ mod tests {
             discord_status: DiscordStatus::Song,
             notifications: false,
             image_protocol: ProtocolChoice::Iterm2,
+            alternate_urls: vec!["https://y".into()],
         };
         s.apply_to(&mut c);
         assert_eq!(c.image_protocol.as_deref(), Some("iterm2"));
