@@ -259,15 +259,23 @@ fn save_settings(settings: &Settings, app: &mut App, ctx: &Ctx) {
         settings.apply_to(&mut config);
         config.save(&ctx.config_path)
     });
-    if let Err(e) = saved {
-        tracing::warn!("saving settings failed: {e:#}");
-        app.set_status(format!("Couldn't save settings: {e}"));
-    }
+    let mut list_changed = false;
     if let Some(client) = current_client(&ctx.client) {
         let rebuilt = client.with_alternate_list(&normalize_alternates(&settings.alternate_urls));
         if rebuilt.alternates() != client.alternates() {
+            list_changed = true;
             app.active_address = Some(rebuilt.active_url());
             set_client(&ctx.client, Some(rebuilt));
+        }
+    }
+    if let Err(e) = saved {
+        tracing::warn!("saving settings failed: {e:#}");
+        app.set_status(format!("Couldn't save settings: {e}"));
+        // The status fades, but the address list keeps its note. A failed
+        // save matters more there than whether the address answers.
+        if list_changed {
+            app.address_note = Some(format!("Couldn't save it: {e}"));
+            app.pending_check = None;
         }
     }
 }
@@ -2266,6 +2274,31 @@ mod tests {
             .save(&ctx.config_path)
             .unwrap();
         ctx
+    }
+
+    #[test]
+    fn failed_address_save_replaces_the_note() {
+        let primary = "http://127.0.0.1:1";
+        let client = SubsonicClient::new(primary, "alice", Auth::Password("p".into())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = settings_ctx(dir.path(), Some(client));
+        std::fs::remove_file(&ctx.config_path).unwrap();
+        let mut app = App::logged_in(primary);
+        app.address_note = Some("Checking…".into());
+        app.pending_check = Some(1);
+        let settings = Settings {
+            alternate_urls: vec!["http://c.example".into()],
+            ..Settings::default()
+        };
+        save_settings(&settings, &mut app, &ctx);
+        let note = app.address_note.as_deref().unwrap();
+        assert!(note.starts_with("Couldn't save it: "), "{note}");
+        assert_eq!(app.pending_check, None);
+
+        // A failed save of another setting leaves the address note alone.
+        app.address_note = Some("Reachable".into());
+        save_settings(&settings, &mut app, &ctx);
+        assert_eq!(app.address_note.as_deref(), Some("Reachable"));
     }
 
     #[tokio::test]
