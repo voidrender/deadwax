@@ -19,6 +19,9 @@ const PREV_RESTART_SECS: f64 = 3.0;
 /// How long mpv gets to report back a pause change the engine made. An
 /// older echo was coalesced or skipped and is dropped.
 const PAUSE_ECHO_TTL: Duration = Duration::from_secs(1);
+/// Longest the engine waits to learn whether a failed stream can be retried
+/// on another server address. Commands wait while it does.
+const REPROBE_LIMIT: Duration = Duration::from_secs(5);
 
 pub struct Engine<B> {
     backend: B,
@@ -665,7 +668,11 @@ impl<B: AudioBackend> Engine<B> {
         let Some(url) = self.current_url.clone() else {
             return false;
         };
-        if self.retried_uid == Some(uid) || !(self.reprobe)(url).await {
+        if self.retried_uid == Some(uid) {
+            return false;
+        }
+        let switched = tokio::time::timeout(REPROBE_LIMIT, (self.reprobe)(url)).await;
+        if switched != Ok(true) {
             return false;
         }
         self.retried_uid = Some(uid);
@@ -1055,6 +1062,17 @@ mod tests {
         assert_eq!(ev, []);
         assert_eq!(*seen.lock().unwrap(), ["u:1"]);
         assert_eq!(e.backend.calls, [load("u:1", PLAY), append("u:2")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_reprobe_does_not_hold_the_engine() {
+        let mut e = playing(3)
+            .await
+            .with_reprobe(Arc::new(|_| Box::pin(std::future::pending())));
+        let ev = e
+            .handle_backend(ended(1, EndReason::Error("refused".into())))
+            .await;
+        assert_eq!(ev, [EngineEvent::Error("Couldn't play t0: refused".into())]);
     }
 
     #[tokio::test]

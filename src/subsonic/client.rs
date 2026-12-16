@@ -109,7 +109,7 @@ impl SubsonicClient {
     /// can't be reached, and returns `true` when the active address is no
     /// longer the one `failed_url` was built from.
     pub async fn recover_stream(&self, failed_url: &str) -> bool {
-        if self.ping().await.is_err() {
+        if self.bases.len() == 1 || self.ping().await.is_err() {
             return false;
         }
         !failed_url.starts_with(&format!("{}/rest/", self.active_url()))
@@ -738,6 +738,13 @@ mod tests {
         let c = slow_client(&primary.uri(), &alt.uri());
         c.call_unit("updatePlaylist", &[]).await.unwrap_err();
         assert_eq!(c.active_url(), alt.uri());
+    }
+
+    #[tokio::test]
+    async fn recover_stream_without_alternates_does_not_ping() {
+        let server = ping_server(0).await;
+        let c = client_for(&server);
+        assert!(!c.recover_stream(&c.stream_url("s")).await);
     }
 
     #[tokio::test]
