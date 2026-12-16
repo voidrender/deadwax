@@ -175,6 +175,7 @@ impl App {
                 return (Some(Popup::Settings { sel }), Vec::new());
             }
             self.address_note = None;
+            self.pending_check = None;
             return (
                 Some(Popup::Addresses { sel: 0 }),
                 vec![Effect::RefreshActiveAddress],
@@ -217,6 +218,7 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete if (1..=alternates).contains(&sel) => {
                 let removed = self.settings.alternate_urls.remove(sel - 1);
                 self.address_note = Some(format!("Removed {removed}"));
+                self.pending_check = None;
                 (
                     Some(Popup::Addresses { sel }),
                     vec![Effect::SaveSettings(self.settings.clone())],
@@ -258,6 +260,7 @@ impl App {
         }
         self.settings.alternate_urls.push(url.clone());
         self.address_note = Some("Checking…".into());
+        self.pending_check = Some(url.clone());
         (
             Some(Popup::Addresses {
                 sel: self.settings.alternate_urls.len(),
@@ -495,17 +498,48 @@ mod tests {
     }
 
     #[test]
-    fn address_check_updates_note_while_open() {
-        let checked = || AppEvent::AddressChecked {
-            url: ALT.into(),
+    fn address_check_note_follows_the_pending_address() {
+        let checked = |url: &str| AppEvent::AddressChecked {
+            url: url.into(),
             reachable: true,
         };
+        let tail = "https://tail.example";
+        let add = |app: &mut App| {
+            key(app, KeyCode::Char('a'));
+            type_text(app, "tail.example");
+            key(app, KeyCode::Enter);
+        };
+
+        // A result that lands while the next prompt is open still counts.
         let mut app = with_list();
-        app.handle_event(checked());
+        add(&mut app);
+        key(&mut app, KeyCode::Char('a'));
+        app.handle_event(checked(tail));
+        key(&mut app, KeyCode::Esc);
         assert_eq!(app.address_note.as_deref(), Some("Reachable"));
+
+        // A removal since then wins over the late result.
         let mut app = with_list();
-        app.popup = None;
-        app.handle_event(checked());
+        add(&mut app);
+        key(&mut app, KeyCode::Up);
+        key(&mut app, KeyCode::Char('d'));
+        app.handle_event(checked(tail));
+        assert_eq!(
+            app.address_note.as_deref(),
+            Some("Removed https://alt.example")
+        );
+
+        // Reopening the list drops a check from before.
+        let mut app = with_list();
+        add(&mut app);
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Enter);
+        app.handle_event(checked(tail));
+        assert_eq!(app.address_note, None);
+
+        // A result for an address that wasn't just added is ignored.
+        let mut app = with_list();
+        app.handle_event(checked(ALT));
         assert_eq!(app.address_note, None);
     }
 }

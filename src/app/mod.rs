@@ -459,6 +459,9 @@ pub struct App {
     pub active_address: Option<String>,
     /// A line under the address list about the last change.
     pub address_note: Option<String>,
+    /// The address added last, while its check is still the news. Only
+    /// its result replaces the note.
+    pub pending_check: Option<String>,
     /// The album art protocol this run started with.
     pub image_protocol_at_start: crate::ui::art::ProtocolChoice,
     pub status: Option<(String, Instant)>,
@@ -670,9 +673,8 @@ impl App {
                 Vec::new()
             }
             AppEvent::AddressChecked { url, reachable } => {
-                if matches!(self.popup, Some(Popup::Addresses { .. }))
-                    && self.settings.alternate_urls.contains(&url)
-                {
+                if self.pending_check.as_ref() == Some(&url) {
+                    self.pending_check = None;
                     self.address_note = Some(
                         if reachable {
                             "Reachable"
