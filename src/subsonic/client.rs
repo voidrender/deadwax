@@ -112,7 +112,7 @@ impl SubsonicClient {
         if self.bases.len() == 1 || self.ping().await.is_err() {
             return false;
         }
-        !failed_url.starts_with(&format!("{}/rest/", self.active_url()))
+        !built_from(failed_url, &self.active_url())
     }
 
     /// Sends a request built for one base URL, moving to another address
@@ -429,6 +429,13 @@ impl SubsonicClient {
 /// Whether `url` parses as an http(s) URL with a host.
 fn is_http_url(url: &str) -> bool {
     Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
+
+/// Whether `url` is a request URL built on `base`. The URL went through
+/// `Url`, which lowercases the host and drops a default port, so `base` is
+/// put through it too before comparing.
+fn built_from(url: &str, base: &str) -> bool {
+    Url::parse(&format!("{base}/rest/")).is_ok_and(|prefix| url.starts_with(prefix.as_str()))
 }
 
 /// Whether a request failed without reaching the server.
@@ -786,6 +793,21 @@ mod tests {
         let server = ping_server(0).await;
         let c = client_for(&server);
         assert!(!c.recover_stream(&c.stream_url("s")).await);
+    }
+
+    #[test]
+    fn built_from_compares_canonical_forms() {
+        let c = SubsonicClient::new(
+            "https://Music.example:443/sub",
+            "a",
+            Auth::Password("p".into()),
+        )
+        .unwrap();
+        let url = c.stream_url("s");
+        assert!(built_from(&url, "https://Music.example:443/sub"));
+        assert!(built_from(&url, "https://music.example/sub"));
+        assert!(!built_from(&url, "https://music.example"));
+        assert!(!built_from(&url, "https://other.example/sub"));
     }
 
     #[tokio::test]
