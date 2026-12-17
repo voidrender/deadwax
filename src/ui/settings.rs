@@ -75,10 +75,12 @@ fn row_line(app: &App, row: Row, selected: bool, width: usize) -> Line<'static> 
         Row::DiscordStatus => (s.discord_status.label().to_string(), s.discord),
         Row::Notifications => (on_off(s.notifications).to_string(), s.notifications),
         Row::ImageProtocol => (protocol_label(s.image_protocol).to_string(), true),
-        Row::ServerAddresses => match s.alternate_urls.len() {
-            0 => ("None".to_string(), false),
-            n => (n.to_string(), true),
-        },
+        // Counts the primary too, matching the list this row opens. The
+        // value stays dim until there is an alternate to fall back to.
+        Row::ServerAddresses => (
+            (s.alternate_urls.len() + 1).to_string(),
+            !s.alternate_urls.is_empty(),
+        ),
     };
     // The label on the left and the value on the right, with the label
     // cut short first when the popup is narrow.
@@ -134,8 +136,21 @@ mod tests {
         assert!(line("Discord status").contains("Artist"), "{text}");
         assert!(line("Notifications").contains("Off"), "{text}");
         assert!(line("Album art").contains("Auto"), "{text}");
-        assert!(line("Server addresses").contains("None"), "{text}");
+        assert!(line("Server addresses").contains('1'), "{text}");
         assert!(!text.contains("next start"), "{text}");
+    }
+
+    #[test]
+    fn server_addresses_counts_the_primary_with_the_alternates() {
+        let mut app = App::logged_in("s");
+        app.settings.alternate_urls = vec!["https://t.ts.net".into()];
+        app.popup = Some(Popup::Settings { sel: 0 });
+        let text = render(&mut app, 80, 24);
+        let line = text
+            .lines()
+            .find(|l| l.contains("Server addresses"))
+            .unwrap();
+        assert!(line.contains(" 2 "), "{text}");
     }
 
     #[test]
